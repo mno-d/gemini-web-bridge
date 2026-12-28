@@ -25,7 +25,7 @@ class ContextOverflow extends Error {}
 class UnverifiedDelivery extends Error {}
 class OutputLimit extends Error {}
 class TruncatedStream extends Error {}
-class AttachmentError extends Unavailable {}
+class AttachmentError extends EndpointError {}
 class RateLimit extends Error {
   constructor(retry) {
     super('Model endpoint returned HTTP 429.' + (retry ? ` Please try again in ${retry}s.` : ''))
@@ -569,7 +569,7 @@ async function handleHttpError(response, completion) {
   const retry = [429, 503].includes(status) && /^[1-9]\d{0,8}$/.test(header) ? header : undefined
   if (status === 429 && retry) throw new RateLimit(retry)
   const message = 'Model endpoint returned HTTP ' + status + (retry ? '. Retry after ' + retry + ' seconds.' : '')
-  if (status === 502 && completion.hasInlineMedia && !completion.strippedMedia && isAttachmentErrorText(rawErrorText)) {
+  if (status === 502 && isAttachmentErrorText(rawErrorText)) {
     throw new AttachmentError('HTTP 502', status, message, retry)
   }
   const Failure = unavailable && transient ? Unavailable : EndpointError

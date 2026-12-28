@@ -448,3 +448,24 @@ test('Responses API prunes old input_image parts and falls back on attachment 50
   assert.equal(seen[0].input[9].content.some(p => p.type === 'input_image'), true)
   assert.equal(seen[1].input[9].content.some(p => p.type === 'input_image'), false)
 })
+
+test('repeated attachment 502 errors without inline media do not trip the circuit breaker', async t => {
+  let calls = 0
+  const { send } = await localGateway(t, async (req, res) => {
+    req.resume()
+    calls++
+    if (calls <= 4) {
+      return res.writeHead(502, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        error: { message: '处理附件时官网没有返回数据，状态码 8' },
+      }))
+    }
+    res.end(event({ content: 'still-open' }, 'stop') + done)
+  })
+  for (let i = 0; i < 4; i++) {
+    const res = await send({ ...request, stream: true })
+    assert.equal(res.status, 502)
+  }
+  const ok = await send({ ...request, stream: true })
+  assert.equal(ok.status, 200)
+  assert.match(await ok.text(), /still-open/)
+})
