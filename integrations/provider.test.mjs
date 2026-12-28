@@ -532,6 +532,16 @@ test('replies without a complete think block keep their full text', () => {
   assert.equal(splitText([]).content, '')
 })
 
+test('native reasoning headings never precede or interrupt the requested thinking', () => {
+  const split = createThoughtSplitter()
+  const deltas = [{ role: 'assistant', content: '' }, { reasoning_content: 'Checking files\n\n' }, { content: '<think>読み' },
+    { reasoning_content: 'Planning\n\n', content: 'ます。</think>答え' }, { reasoning_content: 'Done\n\n' }, { content: 'です' }]
+  const out = deltas.flatMap(delta => split({ choices: [{ index: 0, delta, finish_reason: null }] })).map(part => part.choices[0].delta)
+  assert.equal(out[0].role, 'assistant')
+  assert.equal(out.map(d => d.reasoning_content ?? '').join(''), '読みます。')
+  assert.equal(out.map(d => d.content ?? '').join(''), '答えです')
+})
+
 test('visible thinking is opt-in, needs a thinking level and survives tool calls', async t => {
   const seen = []
   const { headers, send } = await localGateway(t, async (req, res) => {
@@ -552,7 +562,7 @@ test('visible thinking is opt-in, needs a thinking level and survives tool calls
   assert.deepEqual(seen[1].messages.slice(1), body.messages.slice(1))
   assert.doesNotMatch(text, /think>/)
   const deltas = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)).choices[0].delta)
-  assert.equal(deltas.map(d => d.reasoning_content ?? '').join(''), 'heading\n\n読みます。')
+  assert.equal(deltas.map(d => d.reasoning_content ?? '').join(''), '読みます。')
   assert.equal(deltas.flatMap(d => d.tool_calls ?? [])[0].id, 'one')
 
   const { reasoning_effort, ...plain } = body

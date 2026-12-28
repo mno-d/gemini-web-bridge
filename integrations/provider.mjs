@@ -333,6 +333,7 @@ function requestThoughts(messages, language) {
 }
 
 // Moves a leading <think> block from content to reasoning_content, even if the tags are split across chunks.
+// Gemini Web's own headings are dropped: they are mostly English and clients show the first line as the summary.
 export function createThoughtSplitter() {
   const open = '<think>'
   const close = '</think>'
@@ -380,11 +381,14 @@ export function createThoughtSplitter() {
   }
   return chunk => {
     const choice = chunk.choices?.[0]
-    const { content, reasoning_content: heading, ...delta } = choice?.delta ?? {}
-    const last = !!(choice?.finish_reason || delta.tool_calls)
-    if (!choice || (state === 'answer' && !held) || (typeof content !== 'string' && !last)) return [chunk]
+    if (!choice) return [chunk]
+    const { reasoning_content: heading, ...visible } = choice.delta ?? {}
+    const { content, ...delta } = visible
+    const last = !!(choice.finish_reason || delta.tool_calls)
+    if ((state === 'answer' && !held) || (typeof content !== 'string' && !last)) {
+      return [heading ? { ...chunk, choices: [{ ...choice, delta: visible }] } : chunk]
+    }
     const parts = split(content ?? '', last)
-    if (heading) parts.unshift({ reasoning_content: heading })
     // Never end with an empty answer because the closing tag or the text after it is missing.
     if ((state === 'thinking' || state === 'gap') && choice.finish_reason === 'stop') parts.push({ content: thoughts })
     if (last || Object.keys(delta).length) parts.push(delta)
