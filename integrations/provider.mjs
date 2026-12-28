@@ -6,7 +6,7 @@ import { json as readJSON, text as readText } from 'node:stream/consumers'
 
 import { runAgentLoop } from './agent-loop.mjs'
 import { createMonitor } from './monitor.mjs'
-import { createBreaker, EndpointError, settings, Unavailable } from './resilience.mjs'
+import { createBreaker, createUploadPacer, EndpointError, settings, Unavailable } from './resilience.mjs'
 import { validateToolArguments } from './schema.mjs'
 import { maxBytes, readSSE, streamEnd, streamWriter, writeSSE } from './stream.mjs'
 
@@ -113,6 +113,26 @@ function pruneInlineMedia(messages, { maxImages, maxMediaBytes, maxAgeMessages =
     return { ...msg, content: nextContent }
   })
   return { changed: true, messages: nextMessages, kept, omitted }
+}
+
+// Agents replay every earlier image on each turn. Only those after the last reply are new to the model.
+function omitMedia(completion, { seenOnly = false, reason }) {
+  const parsed = JSON.parse(completion.body)
+  const field = completion.responses ? 'input' : 'messages'
+  const items = parsed[field]
+  if (!Array.isArray(items)) return
+  const lastReply = items.findLastIndex(item => item?.role === 'assistant' || item?.type?.endsWith('_call'))
+  const pruned = pruneInlineMedia(items, {
+    maxImages: seenOnly ? Infinity : 0,
+    maxMediaBytes: Infinity,
+    maxAgeMessages: seenOnly ? items.length - lastReply - 1 : 0,
+    responses: completion.responses,
+    reason,
+  })
+  completion.hasInlineMedia = pruned.kept > 0
+  if (!pruned.changed) return
+  parsed[field] = pruned.messages
+  completion.body = JSON.stringify(parsed)
 }
 
 function reasoningLevel(request) {
@@ -227,8 +247,85 @@ function appendToolPart(calls, part) {
   }
 }
 
+// Gemini Web only exposes short headings of its reasoning. On request, ask the model to explain its thinking first.
+function requestThoughts(messages, language) {
+  const name = new Intl.DisplayNames(['en'], { type: 'language' }).of(language)
+  const text = '# Visible thinking\n' +
+    `Begin every reply, including replies that call tools, with <think>...</think>. Inside, write 2 to 5 natural sentences in ${name}: ` +
+    'what you learned from the latest message or tool result, what you are weighing, and what you will do next and why. Be specific. ' +
+    'After </think>, continue with the normal answer or tool call. The user sees this block separately, ' +
+    'so do not mention these tags or repeat its content in the answer.'
+  const [first, ...rest] = messages
+  if (first?.role !== 'system' && first?.role !== 'developer') return [{ role: 'system', content: text }, ...messages]
+  const content = Array.isArray(first.content)
+    ? [...first.content, { type: 'text', text }] : (first.content ?? '') + '\n\n' + text
+  return [{ ...first, content }, ...rest]
+}
+
+// Moves a leading <think> block from content to reasoning_content, even if the tags are split across chunks.
+export function createThoughtSplitter() {
+  const open = '<think>'
+  const close = '</think>'
+  let state = 'start'
+  let held = ''
+  let thoughts = ''
+  function split(text, last) {
+    const parts = []
+    held += text
+    if (state === 'start') {
+      const lead = held.trimStart()
+      if (lead.startsWith(open)) {
+        state = 'thinking'
+        held = lead.slice(open.length)
+      } else if (last || !open.startsWith(lead)) state = 'answer'
+      else return parts
+    }
+    if (state === 'thinking') {
+      if (!thoughts) held = held.trimStart()
+      const end = held.indexOf(close)
+      let size = end
+      if (end < 0) {
+        // Keep a possible partial closing tag for the next chunk.
+        let partial = last ? 0 : Math.min(close.length - 1, held.length)
+        while (partial && !close.startsWith(held.slice(-partial))) partial--
+        size = held.length - partial
+      }
+      if (size > 0) parts.push({ reasoning_content: held.slice(0, size) })
+      thoughts += held.slice(0, size)
+      held = held.slice(size)
+      if (end >= 0) {
+        state = 'gap'
+        held = held.slice(close.length)
+      }
+    }
+    if (state === 'gap') {
+      held = held.trimStart()
+      if (held) state = 'answer'
+    }
+    if (state === 'answer' && held) {
+      parts.push({ content: held })
+      held = ''
+    }
+    return parts
+  }
+  return chunk => {
+    const choice = chunk.choices?.[0]
+    const { content, reasoning_content: heading, ...delta } = choice?.delta ?? {}
+    const last = !!(choice?.finish_reason || delta.tool_calls)
+    if (!choice || (state === 'answer' && !held) || (typeof content !== 'string' && !last)) return [chunk]
+    const parts = split(content ?? '', last)
+    if (heading) parts.unshift({ reasoning_content: heading })
+    // Never end with an empty answer because the closing tag or the text after it is missing.
+    if ((state === 'thinking' || state === 'gap') && choice.finish_reason === 'stop') parts.push({ content: thoughts })
+    if (last || Object.keys(delta).length) parts.push(delta)
+    return parts.map((part, i) => ({
+      ...chunk, choices: [{ ...choice, delta: part, finish_reason: i === parts.length - 1 ? choice.finish_reason : null }],
+    }))
+  }
+}
+
 // Hold tool calls until both the finish reason and [DONE] have been validated.
-export async function relayStream(body, request, write, timer, ping, trace) {
+export async function relayStream(body, request, write, timer, ping, trace, splitThoughts) {
   const calls = []
   const pending = []
   let finish
@@ -248,6 +345,12 @@ export async function relayStream(body, request, write, timer, ping, trace) {
     const chunk = JSON.parse(data)
     trace?.observe(chunk)
     checkMetadata(chunk, request)
+    if (!splitThoughts) return relay(chunk, data)
+    return (async () => {
+      for (const part of splitThoughts(chunk)) await relay(part, JSON.stringify(part))
+    })()
+  }, write.flush)
+  function relay(chunk, data) {
     if (!Array.isArray(chunk.choices) || chunk.choices.length > 1) throw new Error('Invalid chunk')
     const choice = chunk.choices[0]
     const delta = choice?.delta
@@ -262,7 +365,7 @@ export async function relayStream(body, request, write, timer, ping, trace) {
       if (output) trace?.first()
       return write(data, delta)
     }
-  }, write.flush)
+  }
   if (!complete) throw new TruncatedStream('Missing stream terminator')
   return finish
 }
@@ -526,6 +629,12 @@ async function readCompletionRequest(req, res, models, effort, refresh) {
     } else request.reasoning_effort = effort
     bodyMutated = true
   }
+  const language = req.headers['x-gwb-thoughts']
+  const thoughts = !responses && !!request.stream && level != null && level !== 'off' && /^[a-z]{2,3}$/.test(language ?? '')
+  if (thoughts) {
+    request.messages = requestThoughts(request.messages, language)
+    bodyMutated = true
+  }
   if (bodyMutated) body = JSON.stringify(request)
   // Preserve the resolved level for validation and metrics after dropping the input history.
   if (level != null) request.reasoning_effort = level
@@ -535,7 +644,7 @@ async function readCompletionRequest(req, res, models, effort, refresh) {
   delete request.messages
   delete request.input
   const budget = Math.min(Number(req.headers['x-gwb-wait']) || 0, 7200)
-  return { body, request, responses, model, budget, stateful, hasInlineMedia, strippedMedia: false, sentData: false }
+  return { body, request, responses, model, budget, stateful, hasInlineMedia, thoughts, sentData: false }
 }
 
 async function handleHttpError(response, completion) {
@@ -579,11 +688,17 @@ async function handleHttpError(response, completion) {
 function relayChat(body, completion, write, timer, trace) {
   let pendingRole
   function send(data, delta) {
-    // Gemini-Web2API may send an empty role before a cooldown. Hold it until real output.
-    if (completion.budget > 0 && !completion.sentData && delta?.role === 'assistant' && !delta.content &&
+    // Gemini-Web2API may send an empty role before a cooldown or attachment failure. It is not output, so a retry
+    // is still safe. Hold it if the client can wait out a cooldown, otherwise forward it once to open the stream.
+    if (!completion.sentData && delta?.role === 'assistant' && !delta.content &&
         Object.keys(delta).every(key => key === 'role' || key === 'content')) {
-      pendingRole = data
-      return
+      if (completion.budget > 0) {
+        pendingRole = data
+        return
+      }
+      if (completion.sentRole) return
+      completion.sentRole = true
+      return write('data: ' + data + '\n\n')
     }
     const role = pendingRole ? 'data: ' + pendingRole + '\n\n' : ''
     pendingRole = undefined
@@ -591,7 +706,8 @@ function relayChat(body, completion, write, timer, trace) {
     return write(role + 'data: ' + data + '\n\n')
   }
   send.flush = write.flush
-  return relayStream(body, completion.request, send, timer, () => write(': ping\n\n'), trace)
+  return relayStream(body, completion.request, send, timer, () => write(': ping\n\n'), trace,
+    completion.thoughts ? createThoughtSplitter() : undefined)
 }
 
 function canRetryCooldown(error, completion) {
@@ -602,6 +718,7 @@ function canRetryCooldown(error, completion) {
 
 export async function openProvider(url, key, models, {
   port = 0, token = randomUUID(), effort, updating, refresh, dashboard, agent, allowUnvalidatedToolCalls = false,
+  uploadPacing, defaultHeaders = {},
 } = {}) {
   if (agent != null) {
     if (!agent || typeof agent !== 'object' || typeof agent.token !== 'string' || !agent.token ||
@@ -616,6 +733,7 @@ export async function openProvider(url, key, models, {
   const monitor = createMonitor()
   const { idleTimeout, fallback } = settings(key, token)
   const enter = createBreaker()
+  const uploads = createUploadPacer(uploadPacing)
   const primary = { url, key }
   let lastIssue
   let active = 0
@@ -687,9 +805,8 @@ export async function openProvider(url, key, models, {
     }
   }
 
-  async function waitForCooldown(seconds, modelId, res, signal) {
-    const ms = Number(seconds) * 1000
-    report('cooldown', modelId, new Date(Date.now() + ms).toISOString())
+  async function pause(ms, reason, modelId, res, signal) {
+    report(reason, modelId, new Date(Date.now() + ms).toISOString())
     if (!res.headersSent) res.setHeader('Content-Type', 'text/event-stream')
     waiting++
     try {
@@ -702,38 +819,46 @@ export async function openProvider(url, key, models, {
     }
   }
 
+  // Google rejects uploads once an account sends too many, then accepts about one a minute. While that lasts, send
+  // only new images, one request at a time, and drop an image only when waiting did not help.
+  async function forwardPaced(completion, res, signal, trace) {
+    const { request } = completion
+    const canWait = !!request.stream && !completion.responses
+    for (let failures = 0; ; completion.started = false) {
+      if (completion.hasInlineMedia && uploads.limited()) {
+        omitMedia(completion, { seenOnly: true, reason: 'earlier inline image(s) omitted while uploads are limited; reopen the file if needed' })
+        if (completion.hasInlineMedia) {
+          const ms = failures > 1 ? undefined : uploads.reserve(canWait)
+          if (ms === undefined) {
+            report('attachment_fallback', request.model)
+            omitMedia(completion, { reason: 'inline image(s) omitted after upstream attachment failure' })
+          } else if (ms) await pause(ms, 'attachment_wait', request.model, res, signal)
+        }
+        if (failures) trace.retry(completion.body)
+      }
+      try {
+        return await forward(completion, res, signal, trace, primary)
+      } catch (error) {
+        if (!(error instanceof AttachmentError) || !completion.hasInlineMedia || completion.sentData ||
+            (res.headersSent && !request.stream)) throw error
+        failures++
+        uploads.rejected()
+      }
+    }
+  }
+
   async function recover(completion, res, signal, trace) {
     const { request, model } = completion
     let finish
     try {
       finish = enter(model)
       try {
-        await forward(completion, res, signal, trace, primary)
+        await forwardPaced(completion, res, signal, trace)
       } catch (error) {
-        if (error instanceof AttachmentError && completion.hasInlineMedia && !completion.sentData && (request.stream || !res.headersSent) && !completion.strippedMedia) {
-          const parsed = JSON.parse(typeof completion.body === 'string' ? completion.body : completion.body.toString('utf8'))
-          const mediaField = completion.responses ? 'input' : 'messages'
-          const stripped = pruneInlineMedia(parsed[mediaField], {
-            maxImages: 0,
-            maxMediaBytes: 0,
-            responses: completion.responses,
-            reason: 'inline image(s) omitted after upstream attachment failure',
-          })
-          if (!stripped.changed) throw error
-          report('attachment_fallback', request.model)
-          parsed[mediaField] = stripped.messages
-          completion.body = JSON.stringify(parsed)
-          completion.hasInlineMedia = false
-          completion.strippedMedia = true
-          completion.started = false
-          trace.retry(completion.body)
-          await forward(completion, res, signal, trace, primary)
-        } else {
-          if (!canRetryCooldown(error, completion)) throw error
-          await waitForCooldown(error.retry, request.model, res, signal)
-          trace.retry()
-          await forward(completion, res, signal, trace, primary)
-        }
+        if (!canRetryCooldown(error, completion)) throw error
+        await pause(Number(error.retry) * 1000, 'cooldown', request.model, res, signal)
+        trace.retry()
+        await forwardPaced(completion, res, signal, trace)
       }
       finish('success')
     } catch (error) {
@@ -1012,6 +1137,8 @@ export async function openProvider(url, key, models, {
       return fail(res, 404, 'Unknown endpoint')
     }
     if (updating?.()) return fail(res, 503, 'Gateway update in progress. Retry shortly.')
+    // Sessions that are already open keep their old headers, so the gateway can supply defaults for them.
+    for (const [name, value] of Object.entries(defaultHeaders)) req.headers[name.toLowerCase()] ??= value
     active++
     const abort = new AbortController()
     let completion, trace, reason

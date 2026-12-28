@@ -176,6 +176,10 @@ Resume from the client's saved chat after a disconnect. Check the workspace and 
 
 For streaming Chat Completions, the DSH route sends `X-GWB-Wait: 7200`. When a 429 includes a numeric `Retry-After` or Gemini-Web2API reports a stream cooldown within that budget, the gateway keeps the connection open with SSE pings and retries the same model once. Cancel the request to stop waiting; the gateway cannot resume a disconnected session.
 
+Gemini Web only returns short headings of its reasoning. With `X-GWB-Thoughts: ja` (any two- or three-letter language code), a streaming Chat request with thinking enabled also asks the model to explain its thinking first in that language, and the gateway moves that text to `reasoning_content`. It is an explanation written for the reader, not the model's internal reasoning. The Pi extension sends the system language. To apply either header to every client, including sessions that are already open, set `"defaultHeaders": { "X-GWB-Wait": "600", "X-GWB-Thoughts": "ja" }` in `~/.gemini-web-bridge/config.json` and restart the gateway. A header sent by the client takes precedence.
+
+The Pi extension sends `X-GWB-Wait: 600`, so Pi waits out short account cooldowns but still reports longer usage limits at once.
+
 The gateway does not replay after content has been sent, after a second rate limit, or without a usable delay. The client may apply its own retry policy. Set `X-GWB-Wait` to `"0"` on the DSH provider to disable gateway waiting. DSH request and stream idle timeouts default to 130 minutes on this route, and shorter custom timeouts can interrupt recovery.
 
 The DSH route starts retry backoff at 1.5 seconds. With DSH 0.2.2-rc.5 this gives five retries over about 30 seconds for transient failures. Reconnect existing installations to refresh the route. Explicit retry policies are preserved.

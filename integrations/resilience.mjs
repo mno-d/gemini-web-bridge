@@ -39,6 +39,28 @@ export class EndpointError extends Error {
 
 export class Unavailable extends EndpointError {}
 
+// All requests share the account's upload allowance. After a rejection, hand out one upload slot per interval.
+export function createUploadPacer({ window = 15 * 60000, interval = 90000, patience = 180000 } = {}) {
+  let limitedUntil = 0
+  let nextSlot = 0
+  return {
+    limited: () => performance.now() < limitedUntil,
+    rejected() {
+      const now = performance.now()
+      limitedUntil = now + window
+      nextSlot = Math.max(nextSlot, now + interval)
+    },
+    // Returns the delay before the reserved slot, or undefined if it is too far away.
+    reserve(canWait) {
+      const now = performance.now()
+      const delay = Math.max(0, Math.ceil(nextSlot - now))
+      if (delay > (canWait ? patience : 0)) return
+      nextSlot = now + delay + interval
+      return delay
+    },
+  }
+}
+
 // Each catalog entry has its own failure streak. Ignore old in-flight results after a trip.
 export function createBreaker() {
   const states = new WeakMap()

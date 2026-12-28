@@ -8,7 +8,7 @@ import { createDashboard } from './ui.mjs'
 import { openProvider } from './provider.mjs'
 
 const file = join(homedir(), '.gemini-web-bridge', 'config.json')
-const { url, port, token, models, contextLimit } = JSON.parse(readFileSync(file, 'utf8'))
+const { url, port, token, models, contextLimit, defaultHeaders } = JSON.parse(readFileSync(file, 'utf8'))
 if (!Number.isInteger(port) || port < 1 || port > 65535 || !token || !models?.length) {
   throw new Error('Invalid bridge configuration. Run make connect.')
 }
@@ -108,7 +108,7 @@ async function startGateway() {
   const backendUrl = localURL(url)
   const customSettings = backendUrl !== localDefault || contextLimit != null
   const dashboard = createDashboard(base, backendUrl, refresh, models, customSettings)
-  const gateway = await openProvider(backendUrl, undefined, models, { port, token, updating, refresh, dashboard })
+  const gateway = await openProvider(backendUrl, undefined, models, { port, token, updating, refresh, dashboard, defaultHeaders })
   console.log('Gemini Web Bridge listening on ' + gateway.base)
 }
 

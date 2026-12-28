@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer, ServerResponse } from 'node:http'
 import test from 'node:test'
-import { openProvider, relayStream } from './provider.mjs'
+import { createThoughtSplitter, openProvider, relayStream } from './provider.mjs'
 
 // Scripted failures must never use the developer's backup endpoint or recording directory.
 delete process.env.GEMINI_WEB_FALLBACK
@@ -57,13 +57,13 @@ test('stream activity including keepalives refreshes the idle timeout', async ()
   assert.equal(seen.length, 2)
 })
 
-async function localGateway(t, respond) {
+async function localGateway(t, respond, options) {
   const upstream = createServer(respond)
   upstream.listen(0, '127.0.0.1')
   await once(upstream, 'listening')
   t.after(() => upstream.close())
   const gateway = await openProvider('http://127.0.0.1:' + upstream.address().port, 'test-key',
-    [{ id: 'fixture', efforts: ['high'] }])
+    [{ id: 'fixture', efforts: ['high'] }], options)
   t.after(gateway.close)
   const headers = { authorization: 'Bearer ' + gateway.token }
   const send = body => fetch(gateway.base + '/chat/completions', { method: 'POST', headers, body: JSON.stringify(body) })
@@ -362,7 +362,7 @@ test('attachment 502 errors retry once without inline images and succeed', async
       }))
     }
     res.end(event({ content: 'recovered' }, 'stop') + done)
-  })
+ }, { uploadPacing: { patience: 0 } })
   const messages = [{ role: 'user', content: [{ type: 'text', text: 'check' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }]
   const text = await (await send({ ...request, stream: true, messages })).text()
   assert.equal(seen.length, 2)
@@ -386,13 +386,193 @@ test('attachment 502 inside SSE after keepalive ping still falls back without in
       return res.end('data: ' + JSON.stringify({ error: { message: '处理附件时官网没有返回数据，状态码 8' } }) + '\n\n')
     }
     res.end(event({ content: 'recovered-after-ping' }, 'stop') + done)
-  })
+ }, { uploadPacing: { patience: 0 } })
   const messages = [{ role: 'user', content: [{ type: 'text', text: 'check' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }]
   const text = await (await send({ ...request, stream: true, messages })).text()
   assert.equal(seen.length, 2)
   assert.equal(seen[0].messages[0].content.some(p => p.type === 'image_url'), true)
   assert.equal(seen[1].messages[0].content.some(p => p.type === 'image_url'), false)
   assert.match(text, /recovered-after-ping/)
+})
+
+test('attachment 502 after an empty role chunk still falls back and sends the role once', async t => {
+  const seen = []
+  const { send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    seen.push(JSON.parse(raw))
+    // Web2API opens the stream with an empty role once a request has waited about ten seconds.
+    res.write(event({ role: 'assistant', content: '' }))
+    if (seen.length === 1) {
+      return res.end('data: ' + JSON.stringify({ error: { message: '处理附件时官网没有返回数据，状态码 8' } }) + '\n\n')
+    }
+    res.end(event({ content: 'recovered-after-role' }, 'stop') + done)
+ }, { uploadPacing: { patience: 0 } })
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'check' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }]
+  const text = await (await send({ ...request, stream: true, messages })).text()
+  assert.equal(seen.length, 2)
+  assert.equal(seen[1].messages[0].content.some(p => p.type === 'image_url'), false)
+  assert.match(text, /recovered-after-role/)
+  assert.doesNotMatch(text, /"error"/)
+  assert.equal(text.match(/"role":"assistant"/g).length, 1)
+})
+
+test('attachment 502 after visible output is not retried', async t => {
+  let calls = 0
+  const { send } = await localGateway(t, async (req, res) => {
+    calls++
+    await req.resume()
+    res.write(event({ content: 'partial' }))
+    res.end('data: ' + JSON.stringify({ error: { message: '处理附件时官网没有返回数据，状态码 8' } }) + '\n\n')
+  })
+  const messages = [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }]
+  const text = await (await send({ ...request, stream: true, messages })).text()
+  assert.equal(calls, 1)
+  assert.match(text, /partial/)
+  assert.match(text, /HTTP 502/)
+})
+
+const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }
+const rejection = JSON.stringify({ error: { message: '处理附件时官网没有返回数据，状态码 8' } })
+const countImages = body => body.messages.flatMap(m => Array.isArray(m.content) ? m.content : []).filter(p => p.type === 'image_url').length
+
+// Rejects the first uploads, then answers. Records when each request arrived and how many images it carried.
+async function limitedGateway(t, rejections, uploadPacing) {
+  const seen = []
+  const local = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const images = countImages(JSON.parse(raw))
+    seen.push({ images, at: performance.now() })
+    if (images && rejections-- > 0) return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    res.end(event({ content: 'answered' }, 'stop') + done)
+  }, { uploadPacing })
+  const ask = async messages => (await local.send({ ...request, stream: true, messages })).text()
+  return { ...local, seen, ask }
+}
+
+test('a rejected upload waits for the next slot and keeps the image', { timeout: 5000 }, async t => {
+  const { seen, ask } = await limitedGateway(t, 1, { interval: 120 })
+  const text = await ask([{ role: 'user', content: [image] }])
+  assert.deepEqual(seen.map(s => s.images), [1, 1])
+  assert.ok(seen[1].at - seen[0].at >= 110)
+  assert.match(text, /answered/)
+  assert.doesNotMatch(text, /"error"/)
+})
+
+test('an image is dropped after a second rejection', { timeout: 5000 }, async t => {
+  const { seen, ask } = await limitedGateway(t, Infinity, { interval: 30 })
+  assert.match(await ask([{ role: 'user', content: [image] }]), /answered/)
+  assert.deepEqual(seen.map(s => s.images), [1, 1, 0])
+})
+
+test('while uploads are limited only unseen images are sent, spaced across requests', { timeout: 5000 }, async t => {
+  const { seen, ask } = await limitedGateway(t, 1, { interval: 120 })
+  const history = [{ role: 'user', content: [image] }, { role: 'assistant', content: 'seen' }]
+  // The rejected request has nothing new, so it continues at once without images.
+  await ask([...history, { role: 'user', content: 'next' }])
+  assert.deepEqual(seen.map(s => s.images), [1, 0])
+  assert.ok(seen[1].at - seen[0].at < 100)
+  await Promise.all([1, 2].map(() => ask([...history, { role: 'user', content: [image] }])))
+  assert.deepEqual(seen.slice(2).map(s => s.images), [1, 1])
+  assert.ok(seen[2].at - seen[0].at >= 110)
+  assert.ok(seen[3].at - seen[2].at >= 100)
+})
+
+test('images are sent normally again after the limited window', { timeout: 5000 }, async t => {
+  const { seen, ask } = await limitedGateway(t, 1, { interval: 10, window: 60 })
+  const history = [{ role: 'user', content: [image] }, { role: 'assistant', content: 'seen' }, { role: 'user', content: 'next' }]
+  await ask(history)
+  await new Promise(resolve => setTimeout(resolve, 80))
+  await ask(history)
+  assert.deepEqual(seen.map(s => s.images), [1, 0, 1])
+})
+
+test('disconnecting while waiting for an upload slot stops the wait', { timeout: 5000 }, async t => {
+  const { gateway, headers, seen, send } = await limitedGateway(t, 1, { interval: 60000 })
+  const response = await send({ ...request, stream: true, messages: [{ role: 'user', content: [image] }] })
+  await response.body.cancel()
+  for (let i = 0; i < 40; i++) {
+    const status = await (await fetch(gateway.base + '/diagnostics', { headers })).json()
+    if (status.waiting === 0 && status.active === 0) return assert.equal(seen.length, 1)
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  assert.fail('disconnected request is still waiting')
+})
+
+function splitText(chunks, finish = 'stop') {
+  const split = createThoughtSplitter()
+  const seen = { reasoning: '', content: '', finish: [] }
+  for (const [delta, reason] of [...chunks.map(content => [{ content }, null]), [{}, finish]]) {
+    for (const part of split({ choices: [{ index: 0, delta, finish_reason: reason }] })) {
+      const [choice] = part.choices
+      seen.reasoning += choice.delta.reasoning_content ?? ''
+      seen.content += choice.delta.content ?? ''
+      if (choice.finish_reason) seen.finish.push(choice.finish_reason)
+    }
+  }
+  return seen
+}
+
+test('a leading think block moves to reasoning regardless of chunk boundaries', () => {
+  const text = '\n<think>\n原因は a < b の比較です。</thi 次に直します。</think>\n\n直しました。<think>x</think>'
+  const expected = { reasoning: '原因は a < b の比較です。</thi 次に直します。', content: '直しました。<think>x</think>', finish: ['stop'] }
+  for (const size of [1, 2, 3, 5, 9, 1000]) {
+    assert.deepEqual(splitText(text.match(new RegExp(`[^]{1,${size}}`, 'gu'))), expected, 'chunk size ' + size)
+  }
+})
+
+test('replies without a complete think block keep their full text', () => {
+  assert.deepEqual(splitText(['<', 'b>bold']), { reasoning: '', content: '<b>bold', finish: ['stop'] })
+  assert.deepEqual(splitText(['<thi']), { reasoning: '', content: '<thi', finish: ['stop'] })
+  assert.equal(splitText(['<think>only ', 'this']).content, 'only this')
+  assert.equal(splitText(['<think>only this</think>\n']).content, 'only this')
+  assert.equal(splitText([]).content, '')
+})
+
+test('visible thinking is opt-in, needs a thinking level and survives tool calls', async t => {
+  const seen = []
+  const { headers, send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    seen.push(JSON.parse(raw))
+    res.end(event({ role: 'assistant', content: '' }) + event({ reasoning_content: 'heading\n\n' }) +
+      event({ content: '<think>読みます。</think>' }) + tool(call) + end + done)
+  })
+  const body = { ...request, stream: true, messages: [{ role: 'system', content: 'rules' }, ...request.messages] }
+  assert.match(await (await send(body)).text(), /<think>/)
+  assert.deepEqual(seen[0].messages, body.messages)
+
+  headers['X-GWB-Thoughts'] = 'ja'
+  const text = await (await send(body)).text()
+  assert.match(seen[1].messages[0].content, /^rules\n\n[^]*in Japanese/)
+  assert.deepEqual(seen[1].messages.slice(1), body.messages.slice(1))
+  assert.doesNotMatch(text, /think>/)
+  const deltas = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)).choices[0].delta)
+  assert.equal(deltas.map(d => d.reasoning_content ?? '').join(''), 'heading\n\n読みます。')
+  assert.equal(deltas.flatMap(d => d.tool_calls ?? [])[0].id, 'one')
+
+  const { reasoning_effort, ...plain } = body
+  await (await send(plain)).text()
+  assert.deepEqual(seen[2].messages, body.messages)
+})
+
+test('gateway header defaults apply only when the client sends none', async t => {
+  const seen = []
+  const { headers, send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    seen.push(JSON.parse(raw).messages.length)
+    res.end(event({ content: '<think>考え</think>答え' }, 'stop') + done)
+  }, { defaultHeaders: { 'X-GWB-Thoughts': 'ja' } })
+  assert.doesNotMatch(await (await send({ ...request, stream: true })).text(), /think>/)
+  headers['X-GWB-Thoughts'] = 'off-now'
+  assert.match(await (await send({ ...request, stream: true })).text(), /<think>/)
+  assert.deepEqual(seen, [2, 1])
 })
 
 test('stale inline images older than recent message window are pruned automatically', async t => {
