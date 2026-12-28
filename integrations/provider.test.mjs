@@ -481,6 +481,19 @@ test('while uploads are limited only unseen images are sent, spaced across reque
   assert.ok(seen[3].at - seen[2].at >= 100)
 })
 
+test('while uploads are limited an uploaded image is reused without waiting', { timeout: 5000 }, async t => {
+  const { seen, ask } = await limitedGateway(t, 1, { interval: 200 })
+  const other = { type: 'image_url', image_url: { url: 'data:image/png;base64,BBBB' } }
+  const history = [{ role: 'user', content: [image] }, { role: 'assistant', content: 'seen' }]
+  await ask(history.slice(0, 1))
+  const start = performance.now()
+  await ask([...history, { role: 'user', content: 'next' }])
+  assert.ok(performance.now() - start < 100)
+  await ask([...history, { role: 'user', content: [other] }])
+  assert.deepEqual(seen.map(s => s.images), [1, 1, 1, 2])
+  assert.ok(seen[3].at - seen[1].at >= 150)
+})
+
 test('images are sent normally again after the limited window', { timeout: 5000 }, async t => {
   const { seen, ask } = await limitedGateway(t, 1, { interval: 10, window: 60 })
   const history = [{ role: 'user', content: [image] }, { role: 'assistant', content: 'seen' }, { role: 'user', content: 'next' }]

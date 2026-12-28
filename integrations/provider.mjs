@@ -55,6 +55,11 @@ function isInlineMediaPart(part) {
   return part?.type === 'image_url' || part?.type === 'input_image' || part?.type === 'file' || part?.type === 'input_file'
 }
 
+function mediaNames(items) {
+  return items.flatMap(item => Array.isArray(item?.content) ? item.content.filter(isInlineMediaPart) : [])
+    .map(part => part.file?.filename ?? part.filename)
+}
+
 function estimateInlineMediaBytes(part) {
   const raw = part?.type === 'file' || part?.type === 'input_file'
     ? (part.file?.file_data ?? part.file_data ?? '')
@@ -67,7 +72,7 @@ function estimateInlineMediaBytes(part) {
   return Buffer.byteLength(raw)
 }
 
-function pruneInlineMedia(messages, { maxImages, maxMediaBytes, maxAgeMessages = Infinity, responses = false, reason }) {
+function pruneInlineMedia(messages, { maxImages = Infinity, maxMediaBytes = Infinity, maxAgeMessages = Infinity, keep: wanted, responses = false, reason }) {
   if (!Array.isArray(messages)) return { changed: false, messages, kept: 0, omitted: 0 }
   const minMessageIndex = Number.isFinite(maxAgeMessages) ? Math.max(0, messages.length - maxAgeMessages) : 0
   const locations = []
@@ -86,7 +91,7 @@ function pruneInlineMedia(messages, { maxImages, maxMediaBytes, maxAgeMessages =
   let keptBytes = 0
   for (let i = locations.length - 1; i >= 0; i--) {
     const loc = locations[i]
-    if (loc.m < minMessageIndex) continue
+    if (loc.m < minMessageIndex || (wanted && !wanted(messages[loc.m].content[loc.p], loc.m))) continue
     if (kept < maxImages && (kept === 0 || keptBytes + loc.bytes <= maxMediaBytes)) {
       keep.add(`${loc.m}:${loc.p}`)
       kept++
@@ -135,20 +140,19 @@ function nameInlineImages(items, responses) {
 }
 
 // Agents replay every earlier image on each turn. Only those after the last reply are new to the model.
-function omitMedia(completion, { seenOnly = false, reason }) {
+// Images that Web2API can reuse always stay.
+function omitMedia(completion, { seenOnly = false, reusable, reason }) {
   const parsed = JSON.parse(completion.body)
   const field = completion.responses ? 'input' : 'messages'
   const items = parsed[field]
   if (!Array.isArray(items)) return
   const lastReply = items.findLastIndex(item => item?.role === 'assistant' || item?.type?.endsWith('_call'))
   const pruned = pruneInlineMedia(items, {
-    maxImages: seenOnly ? Infinity : 0,
-    maxMediaBytes: Infinity,
-    maxAgeMessages: seenOnly ? items.length - lastReply - 1 : 0,
+    keep: (part, index) => (seenOnly && index > lastReply) || reusable(part.file?.filename ?? part.filename),
     responses: completion.responses,
     reason,
   })
-  completion.hasInlineMedia = pruned.kept > 0
+  completion.media = mediaNames(pruned.messages)
   if (!pruned.changed) return
   parsed[field] = pruned.messages
   completion.body = JSON.stringify(parsed)
@@ -684,7 +688,7 @@ async function readCompletionRequest(req, res, models, effort, refresh) {
     return fail(res, 400, 'Unknown model or unsupported thinking level')
   }
   let bodyMutated = false
-  let hasInlineMedia = false
+  let media = []
   const mediaField = responses ? 'input' : 'messages'
   if (Array.isArray(request[mediaField])) {
     const pruned = pruneInlineMedia(request[mediaField], {
@@ -692,12 +696,12 @@ async function readCompletionRequest(req, res, models, effort, refresh) {
       responses,
       reason: 'earlier inline image(s) omitted to stay within attachment limits',
     })
-    hasInlineMedia = pruned.kept > 0
     if (pruned.changed) {
       request[mediaField] = pruned.messages
       bodyMutated = true
     }
     if (nameInlineImages(request[mediaField], responses)) bodyMutated = true
+    media = mediaNames(request[mediaField])
   }
   if (effort || (responses && other != null && reasoning == null)) {
     if (responses) {
@@ -725,7 +729,7 @@ async function readCompletionRequest(req, res, models, effort, refresh) {
   delete request.messages
   delete request.input
   const budget = Math.min(Number(req.headers['x-gwb-wait']) || 0, 7200)
-  return { body, request, responses, model, budget, stateful, hasInlineMedia, thoughts, sentData: false }
+  return { body, request, responses, model, budget, stateful, media, thoughts, sentData: false }
 }
 
 async function handleHttpError(response, completion) {
@@ -826,6 +830,7 @@ export async function openProvider(url, key, models, {
 
   async function forward(completion, res, client, trace, endpoint) {
     const { request, body, responses } = completion
+    const startedAt = performance.now()
     const attempt = new AbortController()
     const signal = AbortSignal.any([client, attempt.signal])
     const timer = setTimeout(() => attempt.abort(), idleTimeout)
@@ -850,6 +855,8 @@ export async function openProvider(url, key, models, {
           const finish = await relayChat(response.body, completion, write, timer, trace)
           if (finish === 'length') report('output_limit', request.model)
         }
+        // Record before the reply ends, because the client may send the next turn at once.
+        if (endpoint === primary) uploads.accepted(completion.media, startedAt)
         return res.end()
       }
 
@@ -906,13 +913,14 @@ export async function openProvider(url, key, models, {
     const { request } = completion
     const canWait = !!request.stream && !completion.responses
     for (let failures = 0; ; completion.started = false) {
-      if (completion.hasInlineMedia && uploads.limited()) {
-        omitMedia(completion, { seenOnly: true, reason: 'earlier inline image(s) omitted while uploads are limited; reopen the file if needed' })
-        if (completion.hasInlineMedia) {
+      const { reusable } = uploads
+      if (completion.media.length && uploads.limited()) {
+        omitMedia(completion, { seenOnly: true, reusable, reason: 'earlier inline image(s) omitted while uploads are limited; reopen the file if needed' })
+        if (!completion.media.every(reusable)) {
           const ms = failures > 1 ? undefined : uploads.reserve(canWait)
           if (ms === undefined) {
             report('attachment_fallback', request.model)
-            omitMedia(completion, { reason: 'inline image(s) omitted after upstream attachment failure' })
+            omitMedia(completion, { reusable, reason: 'inline image(s) omitted after upstream attachment failure' })
           } else if (ms) await pause(ms, 'attachment_wait', request.model, res, signal)
         }
         if (failures) trace.retry(completion.body)
@@ -920,10 +928,10 @@ export async function openProvider(url, key, models, {
       try {
         return await forward(completion, res, signal, trace, primary)
       } catch (error) {
-        if (!(error instanceof AttachmentError) || !completion.hasInlineMedia || completion.sentData ||
+        if (!(error instanceof AttachmentError) || !completion.media.length || completion.sentData ||
             (res.headersSent && !request.stream)) throw error
         failures++
-        uploads.rejected()
+        uploads.rejected(completion.media)
       }
     }
   }

@@ -40,12 +40,22 @@ export class EndpointError extends Error {
 export class Unavailable extends EndpointError {}
 
 // All requests share the account's upload allowance. After a rejection, hand out one upload slot per interval.
-export function createUploadPacer({ window = 15 * 60000, interval = 90000, patience = 180000 } = {}) {
+// A rejected attempt restarts Google's interval, so keep pacing long enough not to probe the limit again and again.
+// Web2API reuses an upload for 25 minutes. Such an image needs no slot.
+export function createUploadPacer({ window = 3600000, interval = 90000, patience = 180000, reuse = 24 * 60000 } = {}) {
   let limitedUntil = 0
   let nextSlot = 0
+  const uploaded = new Map()
+  const reusable = name => uploaded.get(name) > performance.now()
   return {
     limited: () => performance.now() < limitedUntil,
-    rejected() {
+    reusable,
+    accepted(names, startedAt) {
+      for (const [name, until] of uploaded) if (until <= performance.now()) uploaded.delete(name)
+      for (const name of names) if (!uploaded.has(name)) uploaded.set(name, startedAt + reuse)
+    },
+    rejected(names) {
+      for (const name of names) uploaded.delete(name)
       const now = performance.now()
       limitedUntil = now + window
       nextSlot = Math.max(nextSlot, now + interval)
