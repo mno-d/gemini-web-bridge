@@ -575,6 +575,42 @@ test('gateway header defaults apply only when the client sends none', async t =>
   assert.deepEqual(seen, [2, 1])
 })
 
+test('malformed non-string arguments reach clients that ask for them as written', async t => {
+  const parameters = { type: 'object', required: ['path', 'edits'], properties: {
+    path: { type: 'string' }, limit: { type: 'number' }, mode: { enum: [1, 2] },
+    edits: { type: 'array', items: { type: 'object' } } } }
+  const tools = [{ type: 'function', function: { name: 'edit', parameters } }]
+  let args
+  let declared
+  const { headers, send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    declared = JSON.parse(raw).tools[0].function.parameters.properties
+    const text = JSON.stringify(args)
+    const part = { index: 0, id: 'one', type: 'function', function: { name: 'edit', arguments: text.slice(0, 9) } }
+    res.end(tool(part) + tool({ index: 0, function: { arguments: text.slice(9) } }) + end + done)
+  })
+  const reply = async value => {
+    args = value
+    const text = await (await send({ ...request, tools, stream: true })).text()
+    return text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)))
+      .flatMap(chunk => chunk.choices?.[0]?.delta?.tool_calls ?? []).map(part => part.function.arguments).join('')
+  }
+  const broken = '[{"oldText":"a\\d","newText":"b"}]'
+  assert.equal(await reply({ edits: broken, path: 'a' }), '')
+  assert.deepEqual(declared, parameters.properties)
+
+  headers['X-GWB-Raw-Arguments'] = '1'
+  assert.equal(await reply({ edits: broken, path: 'a' }), '{"path":"a","edits":' + broken + '}')
+  assert.deepEqual([declared.path.type, declared.limit.type, declared.mode, declared.edits.type],
+    ['string', ['number', 'string'], { enum: [1, 2] }, ['array', 'string']])
+  // A client must not repair this one: \b would become a backspace.
+  assert.equal(await reply({ edits: '[{"oldText":"\\bfoo\\d"}]', path: 'a' }), '{"path":"a","edits":[{"oldText":"\\bfoo\\d"}]')
+  // Valid calls are unchanged, and other mismatches still fail.
+  assert.equal(await reply({ path: 'a', edits: [{ oldText: 'a' }] }), '{"path":"a","edits":[{"oldText":"a"}]}')
+  assert.equal(await reply({ path: 1, edits: [] }), '')
+})
+
 test('stale inline images older than recent message window are pruned automatically', async t => {
   let received = ''
   const { send } = await localGateway(t, async (req, res) => {

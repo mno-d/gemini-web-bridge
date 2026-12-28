@@ -212,7 +212,7 @@ function validateCalls(calls, finish, request) {
         (required && required !== name)) throw new Error('Invalid tool call')
     if (isCustom) {
       if (typeof call.custom?.input !== 'string') throw new Error('Invalid custom tool input')
-    } else {
+    } else if (!call.unparsed) {
       validateArguments(call.function.arguments, entry.parameters)
     }
     seen.add(call.id)
@@ -244,6 +244,57 @@ function appendToolPart(calls, part) {
       throw new Error('Inconsistent tool call')
     }
     call.function.arguments += args
+  }
+}
+
+// Web2API fails the whole reply when a non-string argument is not valid JSON. If the declared type also allows a
+// string, it returns such an argument as written, and valid arguments keep their type.
+function takesOnlyJson(property) {
+  const types = [property?.type ?? []].flat()
+  return types.length > 0 && !types.includes('string') &&
+    !['$ref', 'anyOf', 'oneOf', 'allOf', 'enum', 'const'].some(key => key in property)
+}
+
+function allowRawArguments(tools) {
+  return tools.map(tool => {
+    const parameters = tool?.type === 'function' ? tool.function?.parameters : undefined
+    if (!parameters?.properties || typeof parameters.properties !== 'object') return tool
+    const properties = Object.fromEntries(Object.entries(parameters.properties).map(([name, property]) =>
+      [name, takesOnlyJson(property) ? { ...property, type: [property.type, 'string'].flat() } : property]))
+    return { ...tool, function: { ...tool.function, parameters: { ...parameters, properties } } }
+  })
+}
+
+// Put arguments that came back as written into the call unquoted. The client then sees the model's own JSON, valid or
+// not, and can report the mistake to the model instead of losing the turn.
+function restoreRawArguments(calls, pending, tools) {
+  const restored = new Map()
+  for (const [index, call] of calls.entries()) {
+    const properties = call.type === 'function' &&
+      tools.find(tool => tool?.type === 'function' && tool.function?.name === call.function.name)?.function.parameters?.properties
+    if (!properties) continue
+    const args = Object.entries(JSON.parse(call.function.arguments))
+    const isRaw = ([name, value]) =>
+      typeof value === 'string' && Object.hasOwn(properties, name) && takesOnlyJson(properties[name])
+    const raw = args.filter(isRaw)
+    if (!raw.length) continue
+    const members = args.filter(arg => !isRaw(arg)).map(([name, value]) => JSON.stringify(name) + ':' + JSON.stringify(value))
+    members.push(...raw.map(([name, value]) => JSON.stringify(name) + ':' + value))
+    // Clients repair stray backslashes, which would turn an unescaped \b or \f into a control character in a file.
+    const repairable = !raw.some(([, value]) => /\\[bf]/.test(value))
+    call.function.arguments = '{' + members.join(',') + (repairable ? '}' : '')
+    call.unparsed = true
+    restored.set(index, call.function.arguments)
+  }
+  if (!restored.size) return
+  for (const [position, data] of pending.entries()) {
+    const chunk = JSON.parse(data)
+    const parts = (chunk.choices[0]?.delta?.tool_calls ?? []).filter(part => restored.has(part.index))
+    for (const part of parts) {
+      part.function = { ...part.function, arguments: restored.get(part.index) }
+      restored.set(part.index, '')
+    }
+    if (parts.length) pending[position] = JSON.stringify(chunk)
   }
 }
 
@@ -331,6 +382,7 @@ export async function relayStream(body, request, write, timer, ping, trace, spli
   let finish
   let output = false
   async function release() {
+    if (request.rawArguments) restoreRawArguments(calls, pending, request.tools)
     validateCalls(calls, finish, request)
     if (output) trace?.first()
     for (const event of pending) {
@@ -635,7 +687,12 @@ async function readCompletionRequest(req, res, models, effort, refresh) {
     request.messages = requestThoughts(request.messages, language)
     bodyMutated = true
   }
-  if (bodyMutated) body = JSON.stringify(request)
+  const rawArguments = !responses && !!request.stream && Array.isArray(request.tools) &&
+    req.headers['x-gwb-raw-arguments'] === '1'
+  if (rawArguments) body = JSON.stringify({ ...request, tools: allowRawArguments(request.tools) })
+  else if (bodyMutated) body = JSON.stringify(request)
+  // Replies are still checked against the declared tools.
+  request.rawArguments = rawArguments
   // Preserve the resolved level for validation and metrics after dropping the input history.
   if (level != null) request.reasoning_effort = level
   const stateful = !!(request.previous_response_id || request.conversation || request.conversation_id || request.store ||

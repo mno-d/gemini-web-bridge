@@ -23,7 +23,11 @@ export default async pi => {
     name: 'Gemini Web', api: 'openai-completions', baseUrl,
     // Pi gives up after a few quick retries, so let the gateway wait out short account cooldowns.
     // Show the model's explanation of its thinking in the system language.
-    headers: { 'X-GWB-Wait': '600', 'X-GWB-Thoughts': Intl.DateTimeFormat().resolvedOptions().locale.split('-')[0] },
+    // Pi reports invalid tool arguments to the model, so take them as written instead of failing the turn.
+    headers: {
+      'X-GWB-Wait': '600', 'X-GWB-Raw-Arguments': '1',
+      'X-GWB-Thoughts': Intl.DateTimeFormat().resolvedOptions().locale.split('-')[0],
+    },
     apiKey: token, authHeader: true, models: await refreshModels(), refreshModels,
   })
 }
