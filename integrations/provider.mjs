@@ -52,11 +52,11 @@ function inlineMediaLimits() {
 }
 
 function isInlineMediaPart(part) {
-  return part?.type === 'image_url' || part?.type === 'input_image' || part?.type === 'file'
+  return part?.type === 'image_url' || part?.type === 'input_image' || part?.type === 'file' || part?.type === 'input_file'
 }
 
 function estimateInlineMediaBytes(part) {
-  const raw = part?.type === 'file'
+  const raw = part?.type === 'file' || part?.type === 'input_file'
     ? (part.file?.file_data ?? part.file_data ?? '')
     : (typeof part?.image_url === 'string' ? part.image_url : part?.image_url?.url ?? '')
   if (typeof raw !== 'string' || !raw) return 0
@@ -67,7 +67,7 @@ function estimateInlineMediaBytes(part) {
   return Buffer.byteLength(raw)
 }
 
-function pruneInlineMedia(messages, { maxImages, maxMediaBytes, maxAgeMessages = Infinity, reason }) {
+function pruneInlineMedia(messages, { maxImages, maxMediaBytes, maxAgeMessages = Infinity, responses = false, reason }) {
   if (!Array.isArray(messages)) return { changed: false, messages, kept: 0, omitted: 0 }
   const minMessageIndex = Number.isFinite(maxAgeMessages) ? Math.max(0, messages.length - maxAgeMessages) : 0
   const locations = []
@@ -108,7 +108,8 @@ function pruneInlineMedia(messages, { maxImages, maxMediaBytes, maxAgeMessages =
       }
     }
     if (!removedHere) return msg
-    nextContent.push({ type: 'text', text: `[${removedHere} ${reason}]` })
+    const textType = responses ? (msg?.role === 'assistant' ? 'output_text' : 'input_text') : 'text'
+    nextContent.push({ type: textType, text: `[${removedHere} ${reason}]` })
     return { ...msg, content: nextContent }
   })
   return { changed: true, messages: nextMessages, kept, omitted }
@@ -413,10 +414,14 @@ async function emitValidatedTools(output, emit) {
 }
 
 // Only release executable items from the validated terminal snapshot, never from partial deltas.
-async function relayResponses(body, request, write, timer, trace) {
+async function relayResponses(body, completion, write, timer, trace) {
+  const { request } = completion
   let sequence = 0
-  const emit = event => write('event: ' + event.type + '\ndata: ' +
-    JSON.stringify({ ...event, sequence_number: sequence++ }) + '\n\n')
+  const emit = event => {
+    completion.sentData = true
+    return write('event: ' + event.type + '\ndata: ' +
+      JSON.stringify({ ...event, sequence_number: sequence++ }) + '\n\n')
+  }
   async function release(event) {
     validateResponse(event.response, request)
     if (event.type !== 'response.' + event.response.status) throw new Error('Invalid status')
@@ -502,14 +507,16 @@ async function readCompletionRequest(req, res, models, effort, refresh) {
   }
   let bodyMutated = false
   let hasInlineMedia = false
-  if (!responses && Array.isArray(request.messages)) {
-    const pruned = pruneInlineMedia(request.messages, {
+  const mediaField = responses ? 'input' : 'messages'
+  if (Array.isArray(request[mediaField])) {
+    const pruned = pruneInlineMedia(request[mediaField], {
       ...inlineMediaLimits(),
+      responses,
       reason: 'earlier inline image(s) omitted to stay within attachment limits',
     })
     hasInlineMedia = pruned.kept > 0
     if (pruned.changed) {
-      request.messages = pruned.messages
+      request[mediaField] = pruned.messages
       bodyMutated = true
     }
   }
@@ -639,7 +646,7 @@ export async function openProvider(url, key, models, {
         if (!res.headersSent) res.setHeader('Content-Type', 'text/event-stream')
         const write = streamWriter(res, signal, trace)
         if (responses) {
-          await relayResponses(response.body, request, write, timer, trace)
+          await relayResponses(response.body, completion, write, timer, trace)
         } else {
           const finish = await relayChat(response.body, completion, write, timer, trace)
           if (finish === 'length') report('output_limit', request.model)
@@ -703,21 +710,23 @@ export async function openProvider(url, key, models, {
       try {
         await forward(completion, res, signal, trace, primary)
       } catch (error) {
-        if (error instanceof AttachmentError && completion.hasInlineMedia && !completion.responses && !completion.sentData && (request.stream || !res.headersSent) && !completion.strippedMedia) {
+        if (error instanceof AttachmentError && completion.hasInlineMedia && !completion.sentData && (request.stream || !res.headersSent) && !completion.strippedMedia) {
           const parsed = JSON.parse(typeof completion.body === 'string' ? completion.body : completion.body.toString('utf8'))
-          const stripped = pruneInlineMedia(parsed.messages, {
+          const mediaField = completion.responses ? 'input' : 'messages'
+          const stripped = pruneInlineMedia(parsed[mediaField], {
             maxImages: 0,
             maxMediaBytes: 0,
+            responses: completion.responses,
             reason: 'inline image(s) omitted after upstream attachment failure',
           })
           if (!stripped.changed) throw error
           report('attachment_fallback', request.model)
-          parsed.messages = stripped.messages
+          parsed[mediaField] = stripped.messages
           completion.body = JSON.stringify(parsed)
           completion.hasInlineMedia = false
           completion.strippedMedia = true
           completion.started = false
-          trace.retry()
+          trace.retry(completion.body)
           await forward(completion, res, signal, trace, primary)
         } else {
           if (!canRetryCooldown(error, completion)) throw error
@@ -1034,7 +1043,7 @@ export async function openProvider(url, key, models, {
           if (!this.hasOutput) trace.first()
           this.hasOutput = true
         },
-        retry: () => trace.retry(),
+        retry: body => trace.retry(body),
         fallback: body => trace.fallback(body),
       })
     } catch (error) {

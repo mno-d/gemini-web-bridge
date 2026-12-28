@@ -41,6 +41,12 @@ test('Windows npm clients receive paths and prompts without cmd interpretation',
   assert.equal(windowsClient('hermes', home), undefined)
   writeFileSync(join(home, 'hermes.exe'), '')
   assert.deepEqual(windowsClient('hermes', home), [join(home, 'hermes.exe')])
+  const broken = mkdtempSync(join(tmpdir(), 'bridge-missing-bin-'))
+  t.after(() => rmSync(broken, { recursive: true, force: true, maxRetries: 5 }))
+  mkdirSync(join(broken, 'node_modules/@deepseek-ai/dsh'), { recursive: true })
+  writeFileSync(join(broken, 'dsh.cmd'), 'exit /b 1')
+  writeFileSync(join(broken, 'node_modules/@deepseek-ai/dsh/package.json'), JSON.stringify({ bin: { other: 'cli.cjs' } }))
+  assert.equal(windowsClient('dsh', broken), undefined)
 })
 
 async function installer(t) {

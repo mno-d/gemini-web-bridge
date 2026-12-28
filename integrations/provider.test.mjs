@@ -411,3 +411,40 @@ test('stale inline images older than recent message window are pruned automatica
   const forwarded = JSON.parse(received)
   assert.equal(forwarded.messages[0].content.some(p => p.type === 'image_url'), false)
 })
+
+test('Responses API prunes old input_image parts and falls back on attachment 502', async t => {
+  const seen = []
+  const { gateway, headers } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    seen.push(JSON.parse(raw))
+    if (seen.length === 1) {
+      return res.writeHead(502, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        error: { message: '处理附件时官网没有返回数据，状态码 8' },
+      }))
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      id: 'resp_1', model: 'fixture', status: 'completed',
+      output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok-responses' }] }],
+    }))
+  })
+  const input = [
+    { role: 'user', content: [{ type: 'input_text', text: 'old' }, { type: 'input_image', image_url: 'data:image/png;base64,AAAA' }] },
+    ...Array.from({ length: 8 }, (_, i) => ({ role: 'user', content: [{ type: 'input_text', text: 'turn ' + i }] })),
+    { role: 'user', content: [{ type: 'input_text', text: 'now' }, { type: 'input_image', image_url: 'data:image/png;base64,BBBB' }] },
+  ]
+  const response = await fetch(gateway.base + '/responses', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ model: 'fixture', input }),
+  })
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.equal(body.output[0].content[0].text, 'ok-responses')
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0].input[0].content.some(p => p.type === 'input_image'), false)
+  assert.equal(seen[0].input[0].content.some(p => p.type === 'input_text' && p.text.includes('omitted')), true)
+  assert.equal(seen[0].input[9].content.some(p => p.type === 'input_image'), true)
+  assert.equal(seen[1].input[9].content.some(p => p.type === 'input_image'), false)
+})

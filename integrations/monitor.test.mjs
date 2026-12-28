@@ -255,4 +255,14 @@ test('retry and fallback clear prior metadata and capture only the final wire re
     assert.deepEqual(saved.frames, [final])
     assert.equal(saved.fallback, fallback)
   }
+  const stripped = { ...request, messages: [{ role: 'user', content: 'stripped' }] }
+  const strippedBody = JSON.stringify(stripped)
+  const trace = start({ ...completion, body: JSON.stringify({ ...request, messages: [{ role: 'user', content: 'x'.repeat(2000) }] }) }, model)
+  trace.retry(strippedBody)
+  trace.observe(final)
+  await trace.end('success')
+  const row = (await snapshot()).recent[0]
+  assert.equal(row.estimatedInput, Math.ceil(Buffer.byteLength(strippedBody) / 4))
+  const saved = JSON.parse(readFileSync(join(dir, '3.json')))
+  assert.deepEqual(saved.request, stripped)
 })
