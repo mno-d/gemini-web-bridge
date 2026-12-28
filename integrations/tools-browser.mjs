@@ -261,6 +261,7 @@ export function validateSafePattern(pattern) {
   if (len > MAX_PATTERN_LENGTH) throw new Error(`Pattern exceeds maximum length of ${MAX_PATTERN_LENGTH} characters`)
   let inCharClass = false
   let parenDepth = 0
+  let unboundedQuantifiers = 0
   let prev = 0 // 0=start, 1=atom, 2=group_close, 3=quantifier, 4=operator
   for (let i = 0; i < len; i++) {
     const code = pattern.charCodeAt(i)
@@ -296,6 +297,9 @@ export function validateSafePattern(pattern) {
       if (prev === 2) throw new Error('Quantified groups such as (ab)+ are not allowed in safe patterns')
       if (prev === 3) throw new Error('Consecutive quantifiers are not allowed in safe patterns')
       if (prev === 0 || prev === 4) throw new Error(`Unexpected quantifier "${pattern[i]}" with nothing to quantify`)
+      if ((code === 42 || code === 43) && ++unboundedQuantifiers > 6) {
+        throw new Error('Too many unbounded quantifiers (* or +) in safe pattern')
+      }
       prev = 3
       continue
     }

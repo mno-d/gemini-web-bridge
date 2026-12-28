@@ -109,6 +109,9 @@ test('validateSafePattern accepts safe regexes and rejects ReDoS constructs', ()
   assert.throws(() => validateSafePattern('(?<=foo)bar'), /lookarounds/i)
   assert.throws(() => validateSafePattern('(?:abc)'), /lookarounds/i)
 
+  // Excessive unbounded quantifiers (e.g. .*.*.*...z polynomial/exponential ReDoS) rejected
+  assert.throws(() => validateSafePattern('.*.*.*.*.*.*.*.*z'), /too many unbounded quantifiers/i)
+
   // Escaped literals inside char classes remain safe
   const escaped = validateSafePattern('\\(literal\\)\\+')
   assert.equal(escaped.test('(literal)+'), true)
@@ -714,6 +717,15 @@ test('End-to-end Headless Chrome CDP integration suite', { skip: !chromeBinary &
     const badPattern = await exec('browser_find', { by: 'pattern', query: '(a+)+' })
     assert.equal(badPattern.isError, true)
     assert.equal(parseJsonResult(badPattern).error_code, 'invalid_pattern')
+
+    // Text search across value/line (searchLower fast path) and NUL-containing needle fallback
+    const findValue = await exec('browser_find', { by: 'text', query: 'submit form' })
+    assert.equal(findValue.isError, false)
+    assert.ok(parseJsonResult(findValue).matches.some(m => m.uid === submitUid))
+
+    const findNul = await exec('browser_find', { by: 'text', query: 'Username\0Role' })
+    assert.equal(findNul.isError, false)
+    assert.equal(parseJsonResult(findNul).count, 0)
 
     // 4. Batch fill form with uids from the SAME snapshot
     const fillFormRes = await exec('browser_fill_form', {
