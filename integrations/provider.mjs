@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -113,6 +113,25 @@ function pruneInlineMedia(messages, { maxImages, maxMediaBytes, maxAgeMessages =
     return { ...msg, content: nextContent }
   })
   return { changed: true, messages: nextMessages, kept, omitted }
+}
+
+// Web2API reuses an upload if the bytes and the file name match, but gives each unnamed image a new name.
+function nameInlineImages(items, responses) {
+  let named = false
+  for (const item of items) {
+    if (!Array.isArray(item?.content)) continue
+    item.content = item.content.map(part => {
+      if (part?.type !== 'image_url' && part?.type !== 'input_image') return part
+      const data = part.image_url?.url ?? part.image_url
+      const extension = /^data:image\/([a-z0-9]+)[^,]*;base64,/i.exec(data)?.[1]
+      if (!extension) return part
+      named = true
+      const hash = createHash('sha256').update(data.slice(data.indexOf(',') + 1)).digest('hex')
+      const file = { filename: hash.slice(0, 16) + '.' + extension, file_data: data }
+      return responses ? { type: 'input_file', ...file } : { type: 'file', file }
+    })
+  }
+  return named
 }
 
 // Agents replay every earlier image on each turn. Only those after the last reply are new to the model.
@@ -674,6 +693,7 @@ async function readCompletionRequest(req, res, models, effort, refresh) {
       request[mediaField] = pruned.messages
       bodyMutated = true
     }
+    if (nameInlineImages(request[mediaField], responses)) bodyMutated = true
   }
   if (effort || (responses && other != null && reasoning == null)) {
     if (responses) {

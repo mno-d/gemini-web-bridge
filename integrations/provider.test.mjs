@@ -340,12 +340,12 @@ test('older inline images in history are pruned to the newest attachment budget'
   const response = await send({ ...request, stream: true, messages })
   assert.equal(response.status, 200)
   const forwarded = JSON.parse(received)
-  const keptImages = forwarded.messages.flatMap(m => m.content.filter(p => p.type === 'image_url'))
+  const keptImages = forwarded.messages.flatMap(m => m.content.filter(p => p.type === 'file'))
   assert.equal(keptImages.length, 3)
-  assert.equal(forwarded.messages[0].content.some(p => p.type === 'image_url'), false)
-  assert.equal(forwarded.messages[1].content.some(p => p.type === 'image_url'), false)
-  assert.equal(forwarded.messages[2].content.some(p => p.type === 'image_url'), true)
-  assert.equal(forwarded.messages[4].content.some(p => p.type === 'image_url'), true)
+  assert.equal(forwarded.messages[0].content.some(p => p.type === 'file'), false)
+  assert.equal(forwarded.messages[1].content.some(p => p.type === 'file'), false)
+  assert.equal(forwarded.messages[2].content.some(p => p.type === 'file'), true)
+  assert.equal(forwarded.messages[4].content.some(p => p.type === 'file'), true)
 })
 
 test('attachment 502 errors retry once without inline images and succeed', async t => {
@@ -366,8 +366,8 @@ test('attachment 502 errors retry once without inline images and succeed', async
   const messages = [{ role: 'user', content: [{ type: 'text', text: 'check' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }]
   const text = await (await send({ ...request, stream: true, messages })).text()
   assert.equal(seen.length, 2)
-  assert.equal(seen[0].messages[0].content.some(p => p.type === 'image_url'), true)
-  assert.equal(seen[1].messages[0].content.some(p => p.type === 'image_url'), false)
+  assert.equal(seen[0].messages[0].content.some(p => p.type === 'file'), true)
+  assert.equal(seen[1].messages[0].content.some(p => p.type === 'file'), false)
   assert.match(text, /recovered/)
 })
 
@@ -390,8 +390,8 @@ test('attachment 502 inside SSE after keepalive ping still falls back without in
   const messages = [{ role: 'user', content: [{ type: 'text', text: 'check' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }]
   const text = await (await send({ ...request, stream: true, messages })).text()
   assert.equal(seen.length, 2)
-  assert.equal(seen[0].messages[0].content.some(p => p.type === 'image_url'), true)
-  assert.equal(seen[1].messages[0].content.some(p => p.type === 'image_url'), false)
+  assert.equal(seen[0].messages[0].content.some(p => p.type === 'file'), true)
+  assert.equal(seen[1].messages[0].content.some(p => p.type === 'file'), false)
   assert.match(text, /recovered-after-ping/)
 })
 
@@ -412,7 +412,7 @@ test('attachment 502 after an empty role chunk still falls back and sends the ro
   const messages = [{ role: 'user', content: [{ type: 'text', text: 'check' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }]
   const text = await (await send({ ...request, stream: true, messages })).text()
   assert.equal(seen.length, 2)
-  assert.equal(seen[1].messages[0].content.some(p => p.type === 'image_url'), false)
+  assert.equal(seen[1].messages[0].content.some(p => p.type === 'file'), false)
   assert.match(text, /recovered-after-role/)
   assert.doesNotMatch(text, /"error"/)
   assert.equal(text.match(/"role":"assistant"/g).length, 1)
@@ -435,7 +435,7 @@ test('attachment 502 after visible output is not retried', async t => {
 
 const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }
 const rejection = JSON.stringify({ error: { message: '处理附件时官网没有返回数据，状态码 8' } })
-const countImages = body => body.messages.flatMap(m => Array.isArray(m.content) ? m.content : []).filter(p => p.type === 'image_url').length
+const countImages = body => body.messages.flatMap(m => Array.isArray(m.content) ? m.content : []).filter(p => p.type === 'file').length
 
 // Rejects the first uploads, then answers. Records when each request arrived and how many images it carried.
 async function limitedGateway(t, rejections, uploadPacing) {
@@ -611,6 +611,33 @@ test('malformed non-string arguments reach clients that ask for them as written'
   assert.equal(await reply({ path: 1, edits: [] }), '')
 })
 
+test('a replayed inline image keeps its file name so the upstream upload cache can match it', async t => {
+  const seen = []
+  const { gateway, headers, send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    seen.push(JSON.parse(raw))
+    res.end(req.url.endsWith('/responses') ? '' : event({ content: 'ok' }, 'stop') + done)
+  })
+  const image = data => ({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + data } })
+  const remote = { type: 'image_url', image_url: { url: 'https://example.com/a.png' } }
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'look' }, image('AAAA'), image('BBBB'), remote] }]
+  await (await send({ ...request, stream: true, messages })).text()
+  await (await send({ ...request, stream: true, messages: [...messages, { role: 'user', content: 'again' }] })).text()
+  const [first, second, last] = seen[0].messages[0].content.slice(1)
+  assert.equal(first.type, 'file')
+  assert.match(first.file.filename, /^[0-9a-f]{16}\.png$/)
+  assert.equal(first.file.file_data, 'data:image/png;base64,AAAA')
+  assert.notEqual(first.file.filename, second.file.filename)
+  assert.deepEqual(last, remote)
+  assert.deepEqual(seen[1].messages[0], seen[0].messages[0])
+
+  await (await fetch(gateway.base + '/responses', { method: 'POST', headers, body: JSON.stringify({ model: 'fixture', reasoning: { effort: 'high' },
+    input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;charset=utf-8;base64,AAAA' }] }] }) })).text()
+  assert.deepEqual(seen[2].input[0].content[0],
+    { type: 'input_file', filename: first.file.filename, file_data: 'data:image/png;charset=utf-8;base64,AAAA' })
+})
+
 test('stale inline images older than recent message window are pruned automatically', async t => {
   let received = ''
   const { send } = await localGateway(t, async (req, res) => {
@@ -625,7 +652,7 @@ test('stale inline images older than recent message window are pruned automatica
   const response = await send({ ...request, stream: true, messages })
   assert.equal(response.status, 200)
   const forwarded = JSON.parse(received)
-  assert.equal(forwarded.messages[0].content.some(p => p.type === 'image_url'), false)
+  assert.equal(forwarded.messages[0].content.some(p => p.type === 'file'), false)
 })
 
 test('Responses API prunes old input_image parts and falls back on attachment 502', async t => {
@@ -659,10 +686,10 @@ test('Responses API prunes old input_image parts and falls back on attachment 50
   const body = await response.json()
   assert.equal(body.output[0].content[0].text, 'ok-responses')
   assert.equal(seen.length, 2)
-  assert.equal(seen[0].input[0].content.some(p => p.type === 'input_image'), false)
+  assert.equal(seen[0].input[0].content.some(p => p.type === 'input_file'), false)
   assert.equal(seen[0].input[0].content.some(p => p.type === 'input_text' && p.text.includes('omitted')), true)
-  assert.equal(seen[0].input[9].content.some(p => p.type === 'input_image'), true)
-  assert.equal(seen[1].input[9].content.some(p => p.type === 'input_image'), false)
+  assert.equal(seen[0].input[9].content.some(p => p.type === 'input_file'), true)
+  assert.equal(seen[1].input[9].content.some(p => p.type === 'input_file'), false)
 })
 
 test('repeated attachment 502 errors without inline media do not trip the circuit breaker', async t => {
