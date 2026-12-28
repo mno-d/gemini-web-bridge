@@ -54,11 +54,13 @@ export function defineTool(def) {
 // ---------------------------------------------------------------------------
 // Default policy: confinement to a workspace root and a sanitized child environment.
 
-const strippedEnv = [/^GEMINI_WEB_/i, /^GWB_/i, /^OPENAI_API_KEY$/i, /^DYLD_/i, /^LD_/i, /^NODE_OPTIONS$/i, /^PYTHONPATH$/i]
+const strippedEnv = /^(?:GEMINI_WEB_|GWB_|DYLD_|LD_)|^(?:OPENAI_API_KEY|NODE_OPTIONS|PYTHONPATH)$/i
 
 export function sanitizeEnv(base, overrides = {}) {
   const env = { ...base, ...overrides }
-  for (const key of Object.keys(env)) if (strippedEnv.some(pattern => pattern.test(key)) || env[key] == null) delete env[key]
+  for (const key of Object.keys(env)) {
+    if (env[key] == null || strippedEnv.test(key)) delete env[key]
+  }
   return env
 }
 
@@ -72,23 +74,25 @@ export function confinePath(base, inputPath) {
   if (typeof inputPath !== 'string' || inputPath === '' || inputPath.includes('\0')) {
     throw new ToolError('Expected a non-empty path.')
   }
-  const target = resolve(base, inputPath)
-  const rest = []
-  let current = target
+  let current = resolve(base, inputPath)
+  let tail // Unresolved suffix below the deepest existing ancestor; allocated only when needed.
   for (;;) {
+    let real
     try {
-      const real = join(realpathSync(current), ...rest)
-      if (!inside(base, real)) throw new ToolError('Path escapes the workspace: ' + inputPath, 'Use a path inside ' + base)
-      return real
+      real = realpathSync(current)
     } catch (error) {
-      if (error instanceof ToolError) throw error
       if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error
       if (lexists(current)) throw new ToolError('Path is a dangling symlink: ' + inputPath)
       const parent = dirname(current)
       if (parent === current) throw new ToolError('Path escapes the workspace: ' + inputPath)
-      rest.unshift(basename(current))
+      const name = basename(current)
+      tail = tail === undefined ? name : join(name, tail)
       current = parent
+      continue
     }
+    const full = tail === undefined ? real : join(real, tail)
+    if (!inside(base, full)) throw new ToolError('Path escapes the workspace: ' + inputPath, 'Use a path inside ' + base)
+    return full
   }
 }
 
@@ -105,10 +109,8 @@ export function createDefaultPolicy(root = process.cwd(), env = process.env) {
   const base = realpathSync(root)
   return {
     root: base,
-    resolvePath: (inputPath, { write = false } = {}) => {
-      void write // The default policy confines reads and writes alike.
-      return confinePath(base, inputPath)
-    },
+    // Reads and writes are confined alike; the second options argument is accepted and ignored.
+    resolvePath: inputPath => confinePath(base, inputPath),
     childEnv: (overrides = {}) => sanitizeEnv(env, overrides),
   }
 }
@@ -138,11 +140,14 @@ const documentExtensions = new Set(['.pdf', '.glb', '.csv', '.tsv', '.xlsx', '.d
 export const mimeFor = path => mimeTypes[extname(path).toLowerCase()] ?? 'application/octet-stream'
 
 export function detectImage(buffer) {
-  const hex = buffer.toString('hex', 0, 12)
-  if (hex.startsWith('89504e470d0a1a0a')) return 'image/png'
-  if (hex.startsWith('ffd8ff')) return 'image/jpeg'
-  if (hex.startsWith('474946383761') || hex.startsWith('474946383961')) return 'image/gif'
-  if (hex.startsWith('52494646') && buffer.toString('latin1', 8, 12) === 'WEBP') return 'image/webp'
+  const length = buffer.length
+  if (length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+    buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a) return 'image/png'
+  if (length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg'
+  if (length >= 6 && buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x38 &&
+    (buffer[4] === 0x37 || buffer[4] === 0x39) && buffer[5] === 0x61) return 'image/gif'
+  if (length >= 12 && buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46 &&
+    buffer[8] === 0x57 && buffer[9] === 0x45 && buffer[10] === 0x42 && buffer[11] === 0x50) return 'image/webp'
   return null
 }
 
@@ -177,6 +182,24 @@ function looksLikeText(head) {
   }
 }
 
+// Reads one candidate file and returns its matching line records; null means skipped.
+async function matchLines(path, needle, exact, limit) {
+  const info = await stat(path).catch(() => null)
+  if (!info || info.size > 2 * MiB) return null
+  const data = await readFile(path).catch(() => null)
+  if (!data || !looksLikeText(data.subarray(0, 8 * KiB))) return null
+  const raw = data.toString('utf8')
+  if (!(exact ? raw : raw.toLowerCase()).includes(needle)) return null
+  const lines = raw.split(/\r?\n/)
+  const found = []
+  for (let i = 0; i < lines.length && found.length < limit; i++) {
+    if ((exact ? lines[i] : lines[i].toLowerCase()).includes(needle)) {
+      found.push({ line: i + 1, text: lines[i].trim().slice(0, 240) })
+    }
+  }
+  return found
+}
+
 // Writes through a sibling temp file and rename so readers never see a partial file.
 export async function atomicWrite(path, data, { mode } = {}) {
   const temp = join(dirname(path), `.${basename(path)}.gwb-${randomBytes(6).toString('hex')}.tmp`)
@@ -195,10 +218,10 @@ export async function atomicWrite(path, data, { mode } = {}) {
 
 export function whichSync(command, env = process.env) {
   if (command.includes('/') || (isWindows && command.includes('\\'))) return null
-  const extensions = isWindows ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean) : ['']
+  const suffixes = isWindows ? ['', ...(env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)] : ['']
   for (const dir of (env.PATH ?? env.Path ?? '').split(delimiter)) {
     if (!dir) continue
-    for (const ext of ['', ...extensions]) {
+    for (const ext of suffixes) {
       const candidate = join(dir, command + ext)
       try {
         if (!statSync(candidate).isFile()) continue
@@ -357,6 +380,15 @@ const sleep = ms => new Promise(resolveSleep => setTimeout(resolveSleep, ms).unr
 // Tool factory
 
 const pathParam = { type: 'string', minLength: 1, description: 'Path relative to the workspace root.' }
+const defaultPath = { ...pathParam, default: '.' }
+const waitParam = (maximum, value) => ({ type: 'integer', minimum: 0, maximum, default: value })
+const objectParam = (properties, extra = {}) => ({ type: 'object', properties, ...extra, additionalProperties: false })
+const workspaceRead = (name, description, parameters, describeCall, execute) =>
+  defineTool({ name, category: 'workspace', description, parameters, readOnly: true, destructive: false, gate: 'fs_read', describeCall, execute })
+const workspaceWrite = (name, description, parameters, describeCall, execute) =>
+  defineTool({ name, category: 'workspace', description, parameters, readOnly: false, destructive: true, gate: 'fs_write', describeCall, execute })
+const cliTool = (name, description, parameters, gate, describeCall, execute) =>
+  defineTool({ name, category: 'cli', description, parameters, readOnly: false, destructive: false, gate, describeCall, execute })
 
 export function createWorkspaceTools({ root = process.cwd() } = {}) {
   const base = realpathSync(root)
@@ -364,22 +396,19 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
   const processes = new Map()
   let pythonCommand
   const shown = path => (inside(base, path) ? relative(base, path) || '.' : path)
+  const readPath = (ctx, path) => policyOf(ctx).resolvePath(path)
+  const writePath = (ctx, path) => policyOf(ctx).resolvePath(path, { write: true })
+  const exitResult = (handle, value, hint, extra = []) => {
+    const ok = handle.exitCode === 0
+    const body = { ok, ...processSummary(handle), ...value, ...(hint && !ok ? { hint } : {}) }
+    return { isError: !ok, content: [jsonPart(body), ...extra] }
+  }
 
-  const listDir = defineTool({
-    name: 'fs_list_dir',
-    category: 'workspace',
-    description: 'List entries (name, type, size) of a workspace directory.',
-    parameters: {
-      type: 'object',
-      properties: { path: { ...pathParam, default: '.' }, max_entries: { type: 'integer', minimum: 1, maximum: 1000, default: 200 } },
-      additionalProperties: false,
-    },
-    readOnly: true,
-    destructive: false,
-    gate: 'fs_read',
-    describeCall: args => 'List ' + (args.path ?? '.'),
-    async execute({ path = '.', max_entries: max = 200 }, ctx) {
-      const dir = policyOf(ctx).resolvePath(path)
+  const listDir = workspaceRead('fs_list_dir', 'List entries (name, type, size) of a workspace directory.',
+    objectParam({ path: defaultPath, max_entries: { type: 'integer', minimum: 1, maximum: 1000, default: 200 } }),
+    args => 'List ' + (args.path ?? '.'),
+    async ({ path = '.', max_entries: max = 200 }, ctx) => {
+      const dir = readPath(ctx, path)
       const names = (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))
       const entries = []
       for (const entry of names.slice(0, max)) {
@@ -389,30 +418,16 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
         entries.push({ name: entry.name, type, ...(size !== undefined ? { size } : {}) })
       }
       return success({ path: shown(dir), entries, total: names.length, truncated: names.length > max })
-    },
-  })
+    })
 
-  const readFileTool = defineTool({
-    name: 'fs_read_file',
-    category: 'workspace',
-    description: 'Read a workspace file. Text returns numbered lines (optionally a 1-indexed start_line/end_line range); ' +
+  const readFileTool = workspaceRead('fs_read_file',
+    'Read a workspace file. Text returns numbered lines (optionally a 1-indexed start_line/end_line range); ' +
       'images (PNG, JPEG, GIF, WebP) and documents such as PDF, GLB or CSV are attached for viewing.',
-    parameters: {
-      type: 'object',
-      properties: {
-        path: pathParam,
-        start_line: { type: 'integer', minimum: 1 },
-        end_line: { type: 'integer', minimum: 1 },
-      },
-      required: ['path'],
-      additionalProperties: false,
-    },
-    readOnly: true,
-    destructive: false,
-    gate: 'fs_read',
-    describeCall: args => 'Read ' + args.path,
-    async execute({ path, start_line: start, end_line: end }, ctx) {
-      const file = policyOf(ctx).resolvePath(path)
+    objectParam({ path: pathParam, start_line: { type: 'integer', minimum: 1 }, end_line: { type: 'integer', minimum: 1 } },
+      { required: ['path'] }),
+    args => 'Read ' + args.path,
+    async ({ path, start_line: start, end_line: end }, ctx) => {
+      const file = readPath(ctx, path)
       const info = await stat(file)
       if (info.isDirectory()) throw new ToolError('Path is a directory: ' + path, 'Use fs_list_dir for directories.')
       if (!info.isFile()) throw new ToolError('Not a regular file: ' + path)
@@ -426,12 +441,11 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
         return success({ path: shown(file), kind: 'image', mimeType: part.mimeType, size: info.size }, [part])
       }
       if (!text || (!ranged && documentExtensions.has(ext))) {
-        if (info.size > maxFileBytes) {
-          throw new ToolError(`File is ${info.size} bytes; attachments are limited to ${maxFileBytes}.`)
-        }
+        if (info.size > maxFileBytes) throw new ToolError(`File is ${info.size} bytes; attachments are limited to ${maxFileBytes}.`)
         const data = await readFile(file)
-        const part = { type: 'file', mimeType: mimeFor(file), filename: basename(file), data, path: file }
-        return success({ path: shown(file), kind: 'file', mimeType: part.mimeType, size: info.size }, [part])
+        const mimeType = mimeFor(file)
+        const part = { type: 'file', mimeType, filename: basename(file), data, path: file }
+        return success({ path: shown(file), kind: 'file', mimeType, size: info.size }, [part])
       }
       if (start !== undefined && end !== undefined && end < start) throw new ToolError('end_line must be >= start_line.')
       const first = start ?? 1
@@ -455,34 +469,18 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
         shownLast = total
       }
       const meta = { path: shown(file), kind: 'text', size: info.size, total_lines: total, start_line: first, end_line: shownLast }
-      if (truncated) {
-        Object.assign(meta, { truncated: true, hint: `Output capped at ${maxTextOutput} bytes; continue with start_line ${shownLast + 1}.` })
-      }
+      if (truncated) Object.assign(meta, { truncated: true, hint: `Output capped at ${maxTextOutput} bytes; continue with start_line ${shownLast + 1}.` })
       return success(meta, [textPart(lines.join('\n'))])
-    },
-  })
+    })
 
-  const writeFileTool = defineTool({
-    name: 'fs_write_file',
-    category: 'workspace',
-    description: 'Create or replace a workspace file atomically. Parent directories are created inside the workspace.',
-    parameters: {
-      type: 'object',
-      properties: {
-        path: pathParam,
-        content: { type: 'string', maxLength: 16 * MiB },
-        encoding: { enum: ['utf8', 'base64'], default: 'utf8' },
-        overwrite: { type: 'boolean', default: true },
-      },
-      required: ['path', 'content'],
-      additionalProperties: false,
-    },
-    readOnly: false,
-    destructive: true,
-    gate: 'fs_write',
-    describeCall: args => 'Write ' + args.path,
-    async execute({ path, content, encoding = 'utf8', overwrite = true }, ctx) {
-      const file = policyOf(ctx).resolvePath(path, { write: true })
+  const writeFileTool = workspaceWrite('fs_write_file',
+    'Create or replace a workspace file atomically. Parent directories are created inside the workspace.',
+    objectParam({ path: pathParam, content: { type: 'string', maxLength: 16 * MiB },
+      encoding: { enum: ['utf8', 'base64'], default: 'utf8' }, overwrite: { type: 'boolean', default: true } },
+    { required: ['path', 'content'] }),
+    args => 'Write ' + args.path,
+    async ({ path, content, encoding = 'utf8', overwrite = true }, ctx) => {
+      const file = writePath(ctx, path)
       const existing = await stat(file).catch(() => null)
       if (existing?.isDirectory()) throw new ToolError('Path is a directory: ' + path)
       if (existing && !overwrite) throw new ToolError('File already exists: ' + path, 'Pass overwrite: true to replace it.')
@@ -490,31 +488,17 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
       const data = Buffer.from(content, encoding)
       await atomicWrite(file, data, { mode: existing ? existing.mode & 0o7777 : undefined })
       return success({ path: shown(file), bytes: data.length, created: !existing })
-    },
-  })
+    })
 
-  const editFileTool = defineTool({
-    name: 'fs_edit_file',
-    category: 'workspace',
-    description: 'Replace old_string with new_string in a workspace file. old_string must match once unless replace_all is set; ' +
+  const editFileTool = workspaceWrite('fs_edit_file',
+    'Replace old_string with new_string in a workspace file. old_string must match once unless replace_all is set; ' +
       'line-ending and trailing-whitespace differences are tolerated.',
-    parameters: {
-      type: 'object',
-      properties: {
-        path: pathParam,
-        old_string: { type: 'string', minLength: 1 },
-        new_string: { type: 'string' },
-        replace_all: { type: 'boolean', default: false },
-      },
-      required: ['path', 'old_string', 'new_string'],
-      additionalProperties: false,
-    },
-    readOnly: false,
-    destructive: true,
-    gate: 'fs_write',
-    describeCall: args => 'Edit ' + args.path,
-    async execute({ path, old_string: oldText, new_string: newText, replace_all: all = false }, ctx) {
-      const file = policyOf(ctx).resolvePath(path, { write: true })
+    objectParam({ path: pathParam, old_string: { type: 'string', minLength: 1 }, new_string: { type: 'string' },
+      replace_all: { type: 'boolean', default: false } },
+    { required: ['path', 'old_string', 'new_string'] }),
+    args => 'Edit ' + args.path,
+    async ({ path, old_string: oldText, new_string: newText, replace_all: all = false }, ctx) => {
+      const file = writePath(ctx, path)
       const info = await stat(file)
       if (!info.isFile()) throw new ToolError('Not a regular file: ' + path)
       const source = await readFile(file, 'utf8')
@@ -541,41 +525,28 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
       output += source.slice(cursor)
       await atomicWrite(file, output, { mode: info.mode & 0o7777 })
       return success({ path: shown(file), replacements: matches.length, line: lineOf(source, matches[0][0]), normalized })
-    },
-  })
+    })
 
-  const searchTool = defineTool({
-    name: 'fs_search',
-    category: 'workspace',
-    description: 'Find workspace files by glob (pattern, e.g. "**/*.mjs") and/or lines containing a literal query. ' +
+  const searchTool = workspaceRead('fs_search',
+    'Find workspace files by glob (pattern, e.g. "**/*.mjs") and/or lines containing a literal query. ' +
       'Skips .git, node_modules and binary files; returns at most 50 matches.',
-    parameters: {
-      type: 'object',
-      properties: {
-        pattern: { type: 'string', minLength: 1, maxLength: 512 },
-        query: { type: 'string', minLength: 1, maxLength: 1024 },
-        path: { ...pathParam, default: '.' },
-        case_sensitive: { type: 'boolean', default: false },
-        max_results: { type: 'integer', minimum: 1, maximum: 50, default: 50 },
-      },
-      anyOf: [{ required: ['pattern'] }, { required: ['query'] }],
-      additionalProperties: false,
-    },
-    readOnly: true,
-    destructive: false,
-    gate: 'fs_read',
-    describeCall: args => 'Search ' + [args.pattern, args.query].filter(Boolean).join(' / '),
-    async execute({ pattern, query, path = '.', case_sensitive: exact = false, max_results: max = 50 }, ctx) {
-      const start = policyOf(ctx).resolvePath(path)
+    objectParam({ pattern: { type: 'string', minLength: 1, maxLength: 512 }, query: { type: 'string', minLength: 1, maxLength: 1024 },
+      path: defaultPath, case_sensitive: { type: 'boolean', default: false }, max_results: { type: 'integer', minimum: 1, maximum: 50, default: 50 } },
+    { anyOf: [{ required: ['pattern'] }, { required: ['query'] }] }),
+    args => 'Search ' + [args.pattern, args.query].filter(Boolean).join(' / '),
+    async ({ pattern, query, path = '.', case_sensitive: exact = false, max_results: max = 50 }, ctx) => {
+      const start = readPath(ctx, path)
       const needle = query && (exact ? query : query.toLowerCase())
+      const matchRelative = Boolean(pattern?.includes('/'))
       const results = []
       let scanned = 0
       let limited = false
       const queue = [start]
-      while (queue.length && results.length < max) {
-        const dir = queue.shift()
+      for (let head = 0; head < queue.length && results.length < max; head++) {
+        const dir = queue[head]
         const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
         entries.sort((a, b) => a.name.localeCompare(b.name))
+        const candidates = []
         for (const entry of entries) {
           if (results.length >= max) break
           const full = join(dir, entry.name)
@@ -584,59 +555,44 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
             continue
           }
           if (!entry.isFile()) continue
-          const rel = relative(start, full).split(sep).join('/')
-          if (pattern && !matchesGlob(pattern.includes('/') ? rel : entry.name, pattern)) continue
+          if (pattern && !matchesGlob(matchRelative ? relative(start, full).split(sep).join('/') : entry.name, pattern)) continue
           if (!needle) {
             results.push({ file: shown(full) })
             continue
           }
-          if (++scanned > 20_000) {
-            limited = true
-            break
-          }
-          const info = await stat(full).catch(() => null)
-          if (!info || info.size > 2 * MiB) continue
-          const data = await readFile(full).catch(() => null)
-          if (!data || !looksLikeText(data.subarray(0, 8 * KiB))) continue
-          const lines = data.toString('utf8').split(/\r?\n/)
-          for (let i = 0; i < lines.length && results.length < max; i++) {
-            if ((exact ? lines[i] : lines[i].toLowerCase()).includes(needle)) {
-              results.push({ file: shown(full), line: i + 1, text: lines[i].trim().slice(0, 240) })
-            }
+          if (++scanned > 20_000) { limited = true; break }
+          candidates.push(full)
+        }
+        // Read candidate files in bounded parallel batches, keeping deterministic entry order.
+        for (let i = 0; i < candidates.length && results.length < max; i += 8) {
+          const batch = candidates.slice(i, i + 8)
+          const matches = await Promise.all(batch.map(full => matchLines(full, needle, exact, max - results.length)))
+          for (let j = 0; j < batch.length && results.length < max; j++) {
+            for (const match of (matches[j] ?? []).slice(0, max - results.length)) results.push({ file: shown(batch[j]), ...match })
           }
         }
         if (limited) break
       }
       return success({ matches: results, truncated: results.length >= max || limited })
-    },
-  })
+    })
 
   const commandProperties = {
     command: { type: 'string', minLength: 1, description: 'Executable to run without a shell (preferred).' },
     args: { type: 'array', items: { type: 'string' }, maxItems: 512, default: [] },
     shell_command: { type: 'string', minLength: 1, maxLength: 32 * KiB, description: 'Shell command line, only when shell syntax is required.' },
-    cwd: { ...pathParam, default: '.' },
+    cwd: defaultPath,
     stdin: { type: 'string', maxLength: MiB },
     wait_ms: { type: 'integer', minimum: 0, maximum: 600_000, default: 30_000 },
     background: { type: 'boolean', default: false, description: 'Keep running after wait_ms and return a process_id.' },
   }
 
-  const cliExec = defineTool({
-    name: 'cli_exec',
-    category: 'cli',
-    description: 'Run a local command in the workspace. Returns exitCode/stdout/stderr if it finishes within wait_ms; ' +
+  const cliExec = cliTool('cli_exec',
+    'Run a local command in the workspace. Returns exitCode/stdout/stderr if it finishes within wait_ms; ' +
       'with background: true a still-running process is kept and a process_id is returned for cli_status and cli_input.',
-    parameters: {
-      type: 'object',
-      properties: commandProperties,
-      oneOf: [{ required: ['command'] }, { required: ['shell_command'] }],
-      additionalProperties: false,
-    },
-    readOnly: false,
-    destructive: false,
-    gate: 'cli_exec',
-    describeCall: args => args.shell_command ?? [args.command, ...(args.args ?? [])].join(' '),
-    async execute({ command, args = [], shell_command: line, cwd = '.', stdin, wait_ms: wait = 30_000, background = false }, ctx) {
+    objectParam(commandProperties, { oneOf: [{ required: ['command'] }, { required: ['shell_command'] }] }),
+    'cli_exec',
+    args => args.shell_command ?? [args.command, ...(args.args ?? [])].join(' '),
+    async ({ command, args = [], shell_command: line, cwd = '.', stdin, wait_ms: wait = 30_000, background = false }, ctx) => {
       const policy = policyOf(ctx)
       const dir = policy.resolvePath(cwd)
       const keep = background || stdin !== undefined
@@ -651,10 +607,7 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
       }
       const finished = await Promise.race([handle.done.then(() => true), sleep(wait).then(() => false)])
       if (handle.error) throw spawnFailure(handle.error, line ?? command)
-      if (finished) {
-        const ok = handle.exitCode === 0
-        return { isError: !ok, content: [jsonPart({ ok, ...processSummary(handle), ...(ok || handle.aborted ? {} : { hint: 'The command failed; see stderr.' }) })] }
-      }
+      if (finished) return exitResult(handle, {}, handle.aborted ? undefined : 'The command failed; see stderr.')
       if (!background) {
         handle.timedOut = true
         killTree(handle.child)
@@ -667,8 +620,7 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
       handle.command = line ?? [command, ...args].join(' ')
       processes.set(id, handle)
       return success({ process_id: id, running: true, pid: handle.child.pid, stdout: handle.stdout.text, stderr: handle.stderr.text })
-    },
-  })
+    })
 
   const background = id => {
     const handle = processes.get(id)
@@ -690,18 +642,10 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
   }
 
   const cliStatus = defineTool({
-    name: 'cli_status',
-    category: 'cli',
+    name: 'cli_status', category: 'cli', readOnly: true, destructive: false, gate: 'fs_read',
     description: 'Report a background process: running state, exit code, and output produced since the last check. ' +
       'Omit process_id to list processes.',
-    parameters: {
-      type: 'object',
-      properties: { process_id: { type: 'string' }, wait_ms: { type: 'integer', minimum: 0, maximum: 60_000, default: 0 } },
-      additionalProperties: false,
-    },
-    readOnly: true,
-    destructive: false,
-    gate: 'fs_read',
+    parameters: objectParam({ process_id: { type: 'string' }, wait_ms: waitParam(60_000, 0) }),
     async execute({ process_id: id, wait_ms: wait = 0 }) {
       if (!id) {
         return success({ processes: [...processes].map(([key, h]) => ({ process_id: key, command: h.command, running: h.running, exitCode: h.exitCode })) })
@@ -712,27 +656,14 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
     },
   })
 
-  const cliInput = defineTool({
-    name: 'cli_input',
-    category: 'cli',
-    description: 'Send stdin text to a background process, close its stdin, or terminate it.',
-    parameters: {
-      type: 'object',
-      properties: {
-        process_id: { type: 'string' },
-        input: { type: 'string', maxLength: MiB },
-        close_stdin: { type: 'boolean', default: false },
-        terminate: { type: 'boolean', default: false },
-        wait_ms: { type: 'integer', minimum: 0, maximum: 60_000, default: 200 },
-      },
-      required: ['process_id'],
-      additionalProperties: false,
-    },
-    readOnly: false,
-    destructive: false,
-    gate: 'cli_exec',
-    describeCall: args => (args.terminate ? 'Terminate ' : 'Send input to ') + args.process_id,
-    async execute({ process_id: id, input, close_stdin: close = false, terminate = false, wait_ms: wait = 200 }) {
+  const cliInput = cliTool('cli_input',
+    'Send stdin text to a background process, close its stdin, or terminate it.',
+    objectParam({ process_id: { type: 'string' }, input: { type: 'string', maxLength: MiB },
+      close_stdin: { type: 'boolean', default: false }, terminate: { type: 'boolean', default: false },
+      wait_ms: waitParam(60_000, 200) }, { required: ['process_id'] }),
+    'cli_exec',
+    args => (args.terminate ? 'Terminate ' : 'Send input to ') + args.process_id,
+    async ({ process_id: id, input, close_stdin: close = false, terminate = false, wait_ms: wait = 200 }) => {
       const handle = background(id)
       if (terminate) {
         killTree(handle.child)
@@ -746,8 +677,7 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
       const value = { process_id: id, ...report(handle) }
       if (!handle.running) processes.delete(id)
       return success(value)
-    },
-  })
+    })
 
   const findPython = async env => {
     if (pythonCommand) return pythonCommand
@@ -759,32 +689,20 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
     throw new ToolError('Python 3 was not found.', isWindows ? 'Install Python 3 so python or py -3 is on PATH.' : 'Install python3 on PATH.')
   }
 
-  const pythonExec = defineTool({
-    name: 'python_exec',
-    category: 'cli',
-    description: 'Run self-contained Python 3 code with the workspace as working directory. ' +
+  const pythonExec = cliTool('python_exec',
+    'Run self-contained Python 3 code with the workspace as working directory. ' +
       'List generated files (charts, images, CSVs) in return_files to attach them to the result.',
-    parameters: {
-      type: 'object',
-      properties: {
-        code: { type: 'string', minLength: 1, maxLength: MiB },
-        timeout_ms: { type: 'integer', minimum: 1000, maximum: 600_000, default: 60_000 },
-        return_files: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 16, default: [] },
-      },
-      required: ['code'],
-      additionalProperties: false,
-    },
-    readOnly: false,
-    destructive: false,
-    gate: 'python_exec',
-    describeCall: args => 'Run Python (' + args.code.split('\n').length + ' lines)',
-    async execute({ code, timeout_ms: timeoutMs = 60_000, return_files: files = [] }, ctx) {
+    objectParam({ code: { type: 'string', minLength: 1, maxLength: MiB },
+      timeout_ms: { type: 'integer', minimum: 1000, maximum: 600_000, default: 60_000 },
+      return_files: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 16, default: [] } }, { required: ['code'] }),
+    'python_exec',
+    args => 'Run Python (' + args.code.split('\n').length + ' lines)',
+    async ({ code, timeout_ms: timeoutMs = 60_000, return_files: files = [] }, ctx) => {
       const policy = policyOf(ctx)
       const env = policy.childEnv({ PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' })
       for (const file of files) policy.resolvePath(file, { write: true }) // Reject escapes before running.
       const python = await findPython(env)
-      const scratchBase = policy.scratchDir ?? tmpdir()
-      const dir = await mkdtemp(join(scratchBase, 'gwb-python-'))
+      const dir = await mkdtemp(join(policy.scratchDir ?? tmpdir(), 'gwb-python-'))
       try {
         const script = join(dir, 'main.py')
         await writeFile(script, code)
@@ -802,33 +720,21 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
             missing.push({ file, error: error.message })
           }
         }
-        const value = { ...processSummary(handle), attached: attachments.map(part => shown(part.path)), ...(missing.length ? { missing } : {}) }
-        const ok = handle.exitCode === 0
-        return { isError: !ok, content: [jsonPart({ ok, ...value, ...(ok ? {} : { hint: 'Fix the Python error shown in stderr and retry.' }) }), ...attachments] }
+        return exitResult(handle,
+          { attached: attachments.map(part => shown(part.path)), ...(missing.length ? { missing } : {}) },
+          'Fix the Python error shown in stderr and retry.', attachments)
       } finally {
         await rm(dir, { recursive: true, force: true })
       }
-    },
-  })
+    })
 
-  const appLaunch = defineTool({
-    name: 'app_launch',
-    category: 'cli',
-    description: 'Launch a desktop application and/or open a workspace file in it (or in its default application).',
-    parameters: {
-      type: 'object',
-      properties: {
-        app: { type: 'string', minLength: 1, maxLength: 256, description: 'Application name or executable, e.g. "Preview" or "blender".' },
-        path: pathParam,
-      },
-      anyOf: [{ required: ['app'] }, { required: ['path'] }],
-      additionalProperties: false,
-    },
-    readOnly: false,
-    destructive: false,
-    gate: 'app_launch',
-    describeCall: args => 'Open ' + [args.app, args.path].filter(Boolean).join(' with '),
-    async execute({ app, path }, ctx) {
+  const appLaunch = cliTool('app_launch',
+    'Launch a desktop application and/or open a workspace file in it (or in its default application).',
+    objectParam({ app: { type: 'string', minLength: 1, maxLength: 256, description: 'Application name or executable, e.g. "Preview" or "blender".' },
+      path: pathParam }, { anyOf: [{ required: ['app'] }, { required: ['path'] }] }),
+    'app_launch',
+    args => 'Open ' + [args.app, args.path].filter(Boolean).join(' with '),
+    async ({ app, path }, ctx) => {
       const policy = policyOf(ctx)
       if (app && (app.startsWith('-') || /[\0\r\n]/.test(app))) throw new ToolError('Invalid application name: ' + app)
       const target = path === undefined ? undefined : policy.resolvePath(path)
@@ -842,8 +748,7 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
         return failure(`Launcher exited with code ${handle.exitCode}.`, 'Check the application name.', processSummary(handle))
       }
       return success({ launched: app ?? 'default application', ...(target ? { path: shown(target) } : {}) })
-    },
-  })
+    })
 
   return {
     tools: [listDir, readFileTool, writeFileTool, editFileTool, searchTool, cliExec, cliStatus, cliInput, pythonExec, appLaunch],
@@ -857,13 +762,17 @@ export function createWorkspaceTools({ root = process.cwd() } = {}) {
 }
 
 // Launch arguments never pass through a shell; Windows reads values from the environment.
+const windowsLaunchCommand = Buffer.from(
+  '$a = @{ FilePath = $env:LAUNCH_APP }; if ($env:LAUNCH_TARGET) { $a.ArgumentList = \'"\' + $env:LAUNCH_TARGET + \'"\' }; Start-Process @a',
+  'utf16le',
+).toString('base64')
+
 function launcher(app, target, env) {
   if (process.platform === 'darwin') return ['open', [...(app ? ['-a', app] : []), ...(target ? [target] : [])], env]
   if (isWindows) {
     if (!app) return ['explorer.exe', [target], env]
-    const script = '$a = @{ FilePath = $env:LAUNCH_APP }; if ($env:LAUNCH_TARGET) { $a.ArgumentList = \'"\' + $env:LAUNCH_TARGET + \'"\' }; Start-Process @a'
-    const encoded = Buffer.from(script, 'utf16le').toString('base64')
-    return ['powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { ...env, LAUNCH_APP: app, LAUNCH_TARGET: target ?? '' }]
+    const launchEnv = { ...env, LAUNCH_APP: app, LAUNCH_TARGET: target ?? '' }
+    return ['powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', windowsLaunchCommand], launchEnv]
   }
   return app ? [app, target ? [target] : [], env] : ['xdg-open', [target], env]
 }
@@ -878,22 +787,19 @@ function findAll(source, needle) {
 function normalize(text) {
   let out = ''
   const map = []
-  let pending = ''
-  let pendingMap = []
+  let wsStart = -1
   for (let i = 0; i < text.length; i++) {
     const char = text[i]
     if (char === '\r' && text[i + 1] === '\n') continue
     if (char === ' ' || char === '\t') {
-      pending += char
-      pendingMap.push(i)
+      if (wsStart === -1) wsStart = i
       continue
     }
-    if (char !== '\n') {
-      out += pending
-      map.push(...pendingMap)
+    if (char !== '\n' && wsStart !== -1) {
+      out += text.slice(wsStart, i)
+      for (let j = wsStart; j < i; j++) map.push(j)
     }
-    pending = ''
-    pendingMap = []
+    wsStart = -1
     out += char
     map.push(i)
   }
