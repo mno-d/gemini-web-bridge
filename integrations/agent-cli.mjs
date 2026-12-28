@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
@@ -7,15 +7,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 
 import { createAgentSession, runAgentLoop } from './agent-loop.mjs'
-import { POLICY_MODES, SANDBOX_MODES, SANDBOX_NETWORK_MODES } from './agent-policy.mjs'
+import { POLICY_MODES } from './agent-policy.mjs'
 import {
-  ALL_SUITES,
-  createAgentRuntime,
-  createTerminalApprover,
-  createTerminalTakeControl,
-  parseMcpSpec,
-  probeCapabilities,
-  resolveSuites,
+  ALL_SUITES, createAgentRuntime, createTerminalApprover, createTerminalTakeControl,
+  parseMcpSpec, probeCapabilities, resolveSuites,
 } from './agent-runtime.mjs'
 import { catalog, localDefault, localURL } from './catalog.mjs'
 import { serveMcp } from './mcp-server.mjs'
@@ -61,228 +56,61 @@ const agentUsage = `Agent & Tool Platform commands:
     cookie                  Update or import Google cookies safely via --file PATH or --stdin (never argv)
     verify                  Re-verify registered account(s) and hot-refresh the installed Bridge gateway`
 
+const booleanOption = short => ({ type: 'boolean', ...(short && { short }) })
+const stringOption = extra => ({ type: 'string', ...extra })
+const helpOption = { help: booleanOption('h') }
+const commonOptions = {
+  ...helpOption, tools: stringOption(), workspace: stringOption(), mcp: stringOption({ multiple: true }),
+  'allow-script': booleanOption(), 'allow-applescript': booleanOption(),
+}
+const runtimeOptions = {
+  ...commonOptions, 'extra-root': stringOption({ multiple: true }),
+  policy: stringOption(), sandbox: stringOption(), 'sandbox-network': stringOption(),
+}
+const browserOptions = { headed: booleanOption(), 'cdp-url': stringOption() }
+const toolsCommandOptions = {
+  ...commonOptions, check: booleanOption(), json: booleanOption(), name: stringOption(),
+  command: stringOption(), description: stringOption(), arg: stringOption({ multiple: true }),
+  'read-only': booleanOption(), dir: stringOption(),
+}
+const mcpServeOptions = { ...runtimeOptions, ...browserOptions }
+const agentOptions = {
+  ...runtimeOptions, ...browserOptions, model: stringOption(), thinking: stringOption(),
+  yes: booleanOption('y'), 'allow-dynamic-mcp': booleanOption(), 'max-steps': stringOption(),
+  system: stringOption(), prompt: stringOption({ short: 'p' }), json: booleanOption(),
+}
+const authOptions = {
+  ...helpOption, json: booleanOption(), account: stringOption(), file: stringOption(),
+  stdin: booleanOption(), wait: booleanOption(), 'no-wait': booleanOption(), timeout: stringOption(),
+}
+
+const emitJson = value => console.log(JSON.stringify(value, null, 2))
+const parseMcpServers = specs => (specs ? specs.map(parseMcpSpec) : null)
+const readJson = res => res.json().catch(() => ({}))
+
 function splitDashArgs(args) {
   const sep = args.indexOf('--')
   return sep < 0 ? { flags: args, rest: [] } : { flags: args.slice(0, sep), rest: args.slice(sep + 1) }
 }
 
+function parseSubcommand(args, allowed, fallback) {
+  const hasSub = args[0] && !args[0].startsWith('-')
+  const sub = hasSub ? args[0] : fallback
+  if (!allowed.includes(sub)) throw new Error(agentUsage)
+  return { sub, flagArgs: hasSub ? args.slice(1) : args }
+}
+
 async function readPipedStdin() {
   if (process.stdin.isTTY) return ''
   const chunks = []
-  for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
-  }
+  for await (const chunk of process.stdin) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
   return Buffer.concat(chunks).toString('utf8').trim()
 }
 
-async function handleToolsCommand(args) {
-  let sub = 'list'
-  let flagArgs = args
-  if (args[0] && !args[0].startsWith('-')) {
-    sub = args[0]
-    flagArgs = args.slice(1)
-  }
-  if (!['list', 'check', 'trust', 'add'].includes(sub)) {
-    throw new Error(agentUsage)
-  }
-
-  // Allow `--arg -s` or `--arg --version` without Node parseArgs rejecting dash-prefixed values.
-  const normalizedFlags = []
-  for (let i = 0; i < flagArgs.length; i++) {
-    if (flagArgs[i] === '--arg' && i + 1 < flagArgs.length) {
-      normalizedFlags.push('--arg=' + flagArgs[++i])
-    } else {
-      normalizedFlags.push(flagArgs[i])
-    }
-  }
-
-  const { values } = parseArgs({
-    args: normalizedFlags,
-    options: {
-      help: { type: 'boolean', short: 'h' },
-      check: { type: 'boolean' },
-      json: { type: 'boolean' },
-      tools: { type: 'string' },
-      workspace: { type: 'string' },
-      mcp: { type: 'string', multiple: true },
-      'allow-script': { type: 'boolean' },
-      'allow-applescript': { type: 'boolean' },
-      name: { type: 'string' },
-      command: { type: 'string' },
-      description: { type: 'string' },
-      arg: { type: 'string', multiple: true },
-      'read-only': { type: 'boolean' },
-      dir: { type: 'string' },
-    },
-  })
-
-  if (values.help) {
-    console.log(agentUsage)
-    return
-  }
-  if (values.check) sub = 'check'
-  const root = resolve(values.workspace ?? process.cwd())
-
-  if (sub === 'trust') {
-    const report = await trustWorkspaceTools({ root })
-    if (values.json) {
-      console.log(JSON.stringify(report, null, 2))
-      return
-    }
-    if (!report.trusted.length && !report.rejected.length) {
-      console.log(`No workspace tool manifests found in ${root}/.gwb/tools`)
-      return
-    }
-    for (const item of report.trusted) {
-      console.log(`Trusted: ${item.file} (sha256: ${item.manifestHash.slice(0, 16)}...)`)
-    }
-    for (const item of report.rejected) {
-      console.error(`Rejected: ${item.file} — ${item.reason}`)
-    }
-    if (report.rejected.length) process.exitCode = 1
-    return
-  }
-
-  if (sub === 'add') {
-    if (!values.name || !values.command || !values.description) {
-      throw new Error('tools add requires --name, --command, and --description.\n\n' + agentUsage)
-    }
-    const paramNames = new Set()
-    for (const template of values.arg ?? []) {
-      for (const match of template.matchAll(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)(\.\.\.)?\}\}/g)) {
-        paramNames.add(match[1])
-      }
-    }
-    const properties = Object.fromEntries([...paramNames].map(param => [param, { type: 'string' }]))
-    const parameters = {
-      type: 'object',
-      properties,
-      ...(paramNames.size ? { required: [...paramNames] } : {}),
-      additionalProperties: false,
-    }
-    const created = await scaffoldToolManifest({
-      name: values.name,
-      description: values.description,
-      command: values.command,
-      args: values.arg ?? [],
-      parameters,
-      ...(values.dir && { dir: resolve(values.dir) }),
-    })
-    if (values['read-only']) {
-      // Update readOnly flag if requested
-      const raw = JSON.parse(readFileSync(created.file, 'utf8'))
-      raw.readOnly = true
-      const { writeFileSync } = await import('node:fs')
-      writeFileSync(created.file, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 })
-    }
-    if (values.json) console.log(JSON.stringify(created, null, 2))
-    else console.log(`Created custom tool manifest: ${created.file}`)
-    return
-  }
-
-  if (sub === 'check') {
-    const caps = await probeCapabilities({ root, fast: false })
-    const custom = await loadCustomTools({ root })
-    const report = {
-      ...caps,
-      plugins: {
-        ...caps.plugins,
-        loaded: custom.tools.map(t => t.name),
-        skipped: custom.skipped,
-        warnings: custom.warnings,
-      },
-    }
-    if (values.json) {
-      console.log(JSON.stringify(report, null, 2))
-      return
-    }
-    console.log(`Platform:       ${report.platform} (Node ${report.node})`)
-    console.log(`Workspace:      ${report.workspace.root}`)
-    const sbx = report.sandbox
-    console.log(`OS Sandbox:     ${sbx?.available ? `Ready (${sbx.backend}: ${sbx.binaryPath})` : 'Unavailable (no kernel sandbox binary detected)'}`)
-    console.log(`Blender:        ${report.blender.available ? `Ready (${report.blender.version || report.blender.command})` : 'Not found (install Blender 3.6+ or set BLENDER_PATH)'}`)
-    console.log(`Browser (CDP):  ${report.browser.available ? `Ready (${report.browser.binaryPath})` : 'No Chromium/Chrome binary detected'}`)
-    const comp = report.computer
-    console.log(`Computer Use:   ${comp.available ? 'Ready' : `Unavailable (${comp.reason || 'missing permissions or display'})`}`)
-    if (Array.isArray(comp.missingPermissions) && comp.missingPermissions.length) {
-      console.log(`  Permissions:  Missing ${comp.missingPermissions.join(', ')}`)
-    }
-    console.log(`Custom Plugins: ${report.plugins.loaded.length} loaded, ${report.plugins.skipped.length} skipped`)
-    for (const warn of report.plugins.warnings) console.log(`  Warning:      ${warn}`)
-    console.log(`Configured MCP: ${report.mcp.configuredServers} server(s) in ~/.gemini-web-bridge/agent.json`)
-    return
-  }
-
-  // sub === 'list'
-  const mcpServers = (values.mcp ?? []).map(parseMcpSpec)
-  const runtime = await createAgentRuntime({
-    root,
-    suites: values.tools ?? 'all',
-    policyMode: 'read-only',
-    mcpServers,
-    allowBrowserScript: Boolean(values['allow-script']),
-    allowAppleScript: Boolean(values['allow-applescript']),
-  })
-  try {
-    const tools = runtime.registry.list()
-    if (values.json) {
-      console.log(JSON.stringify({ suites: runtime.suites, count: tools.length, tools, warnings: runtime.warnings }, null, 2))
-      return
-    }
-    console.log(`Available Tools (${tools.length} across suites: ${runtime.suites.join(', ')})`)
-    console.log('Category\tName\tMode\tGate')
-    for (const tool of tools) {
-      console.log(`${tool.category}\t${tool.name}\t${tool.readOnly ? 'read-only' : 'mutating'}\t${tool.gate}`)
-    }
-    for (const warn of runtime.warnings) console.error('Warning: ' + warn)
-  } finally {
-    await runtime.close()
-  }
-}
-
-async function handleMcpServe(args) {
-  // Protect stdout strictly for MCP JSON-RPC frames.
-  const stdout = process.stdout
-  console.log = (...items) => console.error(...items)
-
-  const { values } = parseArgs({
-    args,
-    options: {
-      help: { type: 'boolean', short: 'h' },
-      tools: { type: 'string' },
-      policy: { type: 'string' },
-      sandbox: { type: 'string' },
-      'sandbox-network': { type: 'string' },
-      workspace: { type: 'string' },
-      'extra-root': { type: 'string', multiple: true },
-      mcp: { type: 'string', multiple: true },
-      headed: { type: 'boolean' },
-      'cdp-url': { type: 'string' },
-      'allow-script': { type: 'boolean' },
-      'allow-applescript': { type: 'boolean' },
-    },
-  })
-
-  if (values.help) {
-    process.stderr.write(agentUsage + '\n')
-    return
-  }
-
-  // MCP host clients provide their own user confirmation UX; default to full-auto within workspace confinement.
-  const policyMode = values.policy ?? 'full-auto'
-  if (!POLICY_MODES.includes(policyMode) || policyMode === 'interactive') {
-    throw new Error('mcp-serve requires a non-interactive --policy: full-auto (default), workspace-write, or read-only')
-  }
-
-  const controller = new AbortController()
-  for (const sig of ['SIGINT', 'SIGTERM']) {
-    process.once(sig, () => controller.abort())
-  }
-
-  const mcpServers = values.mcp ? values.mcp.map(parseMcpSpec) : null
-  const runtime = await createAgentRuntime({
+function buildRuntimeOptions(values, policyMode, mcpServers) {
+  return {
     root: resolve(values.workspace ?? process.cwd()),
-    extraRoots: (values['extra-root'] ?? []).map(p => resolve(p)),
+    extraRoots: (values['extra-root'] ?? []).map(root => resolve(root)),
     suites: values.tools ?? 'default',
     policyMode,
     sandbox: values.sandbox ?? null,
@@ -292,9 +120,139 @@ async function handleMcpServe(args) {
     cdpUrl: values['cdp-url'] ?? null,
     allowBrowserScript: Boolean(values['allow-script']),
     allowAppleScript: Boolean(values['allow-applescript']),
+  }
+}
+
+async function handleToolsCommand(args) {
+  let { sub, flagArgs } = parseSubcommand(args, ['list', 'check', 'trust', 'add'], 'list')
+
+  // Allow `--arg -s` or `--arg --version` without Node parseArgs rejecting dash-prefixed values.
+  const normalizedFlags = []
+  for (let i = 0; i < flagArgs.length; i++) {
+    if (flagArgs[i] === '--arg' && i + 1 < flagArgs.length) normalizedFlags.push('--arg=' + flagArgs[++i])
+    else normalizedFlags.push(flagArgs[i])
+  }
+
+  const { values } = parseArgs({ args: normalizedFlags, options: toolsCommandOptions })
+  if (values.help) {
+    console.log(agentUsage)
+    return
+  }
+  if (values.check) sub = 'check'
+  const root = resolve(values.workspace ?? process.cwd())
+
+  if (sub === 'trust') {
+    const report = await trustWorkspaceTools({ root })
+    if (values.json) return emitJson(report)
+    if (!report.trusted.length && !report.rejected.length) {
+      console.log(`No workspace tool manifests found in ${root}/.gwb/tools`)
+      return
+    }
+    for (const item of report.trusted) console.log(`Trusted: ${item.file} (sha256: ${item.manifestHash.slice(0, 16)}...)`)
+    for (const item of report.rejected) console.error(`Rejected: ${item.file} — ${item.reason}`)
+    if (report.rejected.length) process.exitCode = 1
+    return
+  }
+
+  if (sub === 'add') {
+    if (!values.name || !values.command || !values.description) {
+      throw new Error('tools add requires --name, --command, and --description.\n\n' + agentUsage)
+    }
+    const templates = values.arg ?? []
+    const paramNames = new Set(templates.flatMap(template =>
+      [...template.matchAll(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)(\.\.\.)?\}\}/g)].map(match => match[1])))
+    const created = await scaffoldToolManifest({
+      name: values.name, description: values.description, command: values.command, args: templates,
+      parameters: {
+        type: 'object',
+        properties: Object.fromEntries([...paramNames].map(param => [param, { type: 'string' }])),
+        ...(paramNames.size ? { required: [...paramNames] } : {}),
+        additionalProperties: false,
+      },
+      ...(values.dir && { dir: resolve(values.dir) }),
+    })
+    if (values['read-only']) {
+      const raw = JSON.parse(readFileSync(created.file, 'utf8'))
+      raw.readOnly = true
+      writeFileSync(created.file, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 })
+    }
+    if (values.json) emitJson(created)
+    else console.log(`Created custom tool manifest: ${created.file}`)
+    return
+  }
+
+  if (sub === 'check') {
+    const caps = await probeCapabilities({ root, fast: false })
+    const custom = await loadCustomTools({ root })
+    const report = {
+      ...caps,
+      plugins: { ...caps.plugins, loaded: custom.tools.map(tool => tool.name), skipped: custom.skipped, warnings: custom.warnings },
+    }
+    if (values.json) return emitJson(report)
+    console.log(`Platform:       ${report.platform} (Node ${report.node})`)
+    console.log(`Workspace:      ${report.workspace.root}`)
+    const sandbox = report.sandbox
+    console.log(`OS Sandbox:     ${sandbox?.available ? `Ready (${sandbox.backend}: ${sandbox.binaryPath})` : 'Unavailable (no kernel sandbox binary detected)'}`)
+    console.log(`Blender:        ${report.blender.available ? `Ready (${report.blender.version || report.blender.command})` : 'Not found (install Blender 3.6+ or set BLENDER_PATH)'}`)
+    console.log(`Browser (CDP):  ${report.browser.available ? `Ready (${report.browser.binaryPath})` : 'No Chromium/Chrome binary detected'}`)
+    const computer = report.computer
+    console.log(`Computer Use:   ${computer.available ? 'Ready' : `Unavailable (${computer.reason || 'missing permissions or display'})`}`)
+    if (Array.isArray(computer.missingPermissions) && computer.missingPermissions.length) {
+      console.log(`  Permissions:  Missing ${computer.missingPermissions.join(', ')}`)
+    }
+    console.log(`Custom Plugins: ${report.plugins.loaded.length} loaded, ${report.plugins.skipped.length} skipped`)
+    for (const warning of report.plugins.warnings) console.log(`  Warning:      ${warning}`)
+    console.log(`Configured MCP: ${report.mcp.configuredServers} server(s) in ~/.gemini-web-bridge/agent.json`)
+    return
+  }
+
+  // sub === 'list'
+  const runtime = await createAgentRuntime({
+    root,
+    suites: values.tools ?? 'all',
+    policyMode: 'read-only',
+    mcpServers: parseMcpServers(values.mcp) ?? [],
+    allowBrowserScript: Boolean(values['allow-script']),
+    allowAppleScript: Boolean(values['allow-applescript']),
+  })
+  try {
+    const tools = runtime.registry.list()
+    if (values.json) return emitJson({ suites: runtime.suites, count: tools.length, tools, warnings: runtime.warnings })
+    console.log(`Available Tools (${tools.length} across suites: ${runtime.suites.join(', ')})`)
+    console.log('Category\tName\tMode\tGate')
+    for (const tool of tools) {
+      console.log(`${tool.category}\t${tool.name}\t${tool.readOnly ? 'read-only' : 'mutating'}\t${tool.gate}`)
+    }
+    for (const warning of runtime.warnings) console.error('Warning: ' + warning)
+  } finally {
+    await runtime.close()
+  }
+}
+
+async function handleMcpServe(args) {
+  // Keep stdout exclusively for MCP JSON-RPC frames.
+  const stdout = process.stdout
+  console.log = (...items) => console.error(...items)
+
+  const { values } = parseArgs({ args, options: mcpServeOptions })
+  if (values.help) {
+    process.stderr.write(agentUsage + '\n')
+    return
+  }
+
+  // MCP host clients provide their own confirmation UX; default to full-auto within workspace confinement.
+  const policyMode = values.policy ?? 'full-auto'
+  if (!POLICY_MODES.includes(policyMode) || policyMode === 'interactive') {
+    throw new Error('mcp-serve requires a non-interactive --policy: full-auto (default), workspace-write, or read-only')
+  }
+
+  const controller = new AbortController()
+  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => controller.abort())
+
+  const runtime = await createAgentRuntime({
+    ...buildRuntimeOptions(values, policyMode, parseMcpServers(values.mcp)),
     signal: controller.signal,
   })
-
   try {
     await serveMcp({
       tools: runtime.registry,
@@ -310,33 +268,7 @@ async function handleMcpServe(args) {
 
 async function handleAgentCommand(args) {
   const { flags, rest } = splitDashArgs(args)
-  const { values, positionals } = parseArgs({
-    args: flags,
-    allowPositionals: true,
-    options: {
-      help: { type: 'boolean', short: 'h' },
-      model: { type: 'string' },
-      thinking: { type: 'string' },
-      tools: { type: 'string' },
-      policy: { type: 'string' },
-      yes: { type: 'boolean', short: 'y' },
-      sandbox: { type: 'string' },
-      'sandbox-network': { type: 'string' },
-      workspace: { type: 'string' },
-      'extra-root': { type: 'string', multiple: true },
-      mcp: { type: 'string', multiple: true },
-      'allow-dynamic-mcp': { type: 'boolean' },
-      'max-steps': { type: 'string' },
-      headed: { type: 'boolean' },
-      'cdp-url': { type: 'string' },
-      'allow-script': { type: 'boolean' },
-      'allow-applescript': { type: 'boolean' },
-      system: { type: 'string' },
-      prompt: { type: 'string', short: 'p' },
-      json: { type: 'boolean' },
-    },
-  })
-
+  const { values, positionals } = parseArgs({ args: flags, allowPositionals: true, options: agentOptions })
   if (values.help) {
     console.log(agentUsage)
     return
@@ -346,7 +278,6 @@ async function handleAgentCommand(args) {
   if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 200) {
     throw new Error('--max-steps must be an integer between 1 and 200')
   }
-
   const policyMode = values.yes ? 'full-auto' : (values.policy ?? (process.stdin.isTTY ? 'interactive' : 'workspace-write'))
   if (!POLICY_MODES.includes(policyMode)) {
     throw new Error(`Invalid --policy "${policyMode}". Expected: ${POLICY_MODES.join(', ')}`)
@@ -357,15 +288,15 @@ async function handleAgentCommand(args) {
   if (key && !base) throw new Error('Set GEMINI_WEB_BASE_URL explicitly when using GEMINI_WEB_API_KEY.')
   const upstreamUrl = localURL(base ?? localDefault)
   const { models, unavailable, chatIds } = await catalog(upstreamUrl, key)
-  const chatModels = models.filter(m => chatIds.has(m.id))
+  const chatModels = models.filter(model => chatIds.has(model.id))
   const pool = chatModels.length ? chatModels : models
   if (!pool.length) throw new Error('No text models available. Check access in your local model service.')
 
-  const requestedId = values.model ?? (pool.some(m => m.id === 'gemini-auto') ? 'gemini-auto' : pool[0].id)
+  const requestedId = values.model ?? (pool.some(model => model.id === 'gemini-auto') ? 'gemini-auto' : pool[0].id)
   if (unavailable.has(requestedId)) {
     throw new Error(`${requestedId}: no available account in the local model service.`)
   }
-  const selected = models.find(m => m.id === requestedId)
+  const selected = models.find(model => model.id === requestedId)
   if (!selected) {
     throw new Error(`Unknown model "${requestedId}". Run node integrations/gemini-web.mjs setup to view available IDs.`)
   }
@@ -379,7 +310,7 @@ async function handleAgentCommand(args) {
     throw new Error('Provide a prompt via --prompt "..." (or positional text) when running non-interactively.')
   }
 
-  const mcpServers = values.mcp ? values.mcp.map(parseMcpSpec) : null
+  const mcpServers = parseMcpServers(values.mcp)
   const gateway = await openProvider(upstreamUrl, key, models, {
     effort: values.thinking,
     allowUnvalidatedToolCalls: true,
@@ -387,25 +318,24 @@ async function handleAgentCommand(args) {
   let runtime
   try {
     runtime = await createAgentRuntime({
-      root: resolve(values.workspace ?? process.cwd()),
-      extraRoots: (values['extra-root'] ?? []).map(p => resolve(p)),
-      suites: values.tools ?? 'default',
-      policyMode,
-      sandbox: values.sandbox ?? null,
-      sandboxNetwork: values['sandbox-network'] ?? null,
+      ...buildRuntimeOptions(values, policyMode, mcpServers),
       approve: process.stdin.isTTY ? createTerminalApprover() : null,
       onTakeControl: process.stdin.isTTY ? createTerminalTakeControl() : null,
-      mcpServers,
       allowDynamicMcp: Boolean(values['allow-dynamic-mcp']),
-      headless: !values.headed,
-      cdpUrl: values['cdp-url'] ?? null,
-      allowBrowserScript: Boolean(values['allow-script']),
-      allowAppleScript: Boolean(values['allow-applescript']),
       systemPrompt: values.system ?? '',
     })
 
-    for (const warn of runtime.warnings) process.stderr.write(`[agent warning] ${warn}\n`)
+    for (const warning of runtime.warnings) process.stderr.write(`[agent warning] ${warning}\n`)
 
+    const baseLoopOptions = {
+      endpoint: gateway.base,
+      token: gateway.token,
+      model: selected.id,
+      modelInfo: selected,
+      thinking: values.thinking,
+      systemPrompt: runtime.systemPrompt,
+      registry: runtime.registry,
+    }
     const logStream = process.stderr
     let printedText = false
     function makeEventPrinter(quietText = false) {
@@ -420,7 +350,7 @@ async function handleAgentCommand(args) {
           }
           logStream.write(`[step ${event.step}] -> ${event.call.function.name}\n`)
         } else if (event.type === 'tool_result') {
-          const mediaCount = event.result.content.filter(c => c.type === 'image' || c.type === 'file').length
+          const mediaCount = event.result.content.filter(content => content.type === 'image' || content.type === 'file').length
           const badge = event.result.isError ? 'error' : 'ok'
           const mediaNote = mediaCount ? ` (+${mediaCount} attachment${mediaCount > 1 ? 's' : ''})` : ''
           logStream.write(`[step ${event.step}] <- ${event.call.function.name} [${badge}]${mediaNote}\n`)
@@ -434,19 +364,13 @@ async function handleAgentCommand(args) {
 
     if (singleShot) {
       const controller = new AbortController()
-      const onSig = () => controller.abort()
-      process.once('SIGINT', onSig)
-      process.once('SIGTERM', onSig)
+      const onSignal = () => controller.abort()
+      process.once('SIGINT', onSignal)
+      process.once('SIGTERM', onSignal)
       try {
         const outcome = await runAgentLoop({
-          endpoint: gateway.base,
-          token: gateway.token,
-          model: selected.id,
-          modelInfo: selected,
-          thinking: values.thinking,
-          systemPrompt: runtime.systemPrompt,
+          ...baseLoopOptions,
           messages: [{ role: 'user', content: promptArg }],
-          registry: runtime.registry,
           maxSteps,
           onEvent: makeEventPrinter(Boolean(values.json)),
           signal: controller.signal,
@@ -467,27 +391,16 @@ async function handleAgentCommand(args) {
         } else if (outcome.text) {
           process.stdout.write(outcome.text + '\n')
         }
-        if (outcome.status === 'stalled' || outcome.status === 'max_steps_exceeded') {
-          process.exitCode = 1
-        }
+        if (outcome.status === 'stalled' || outcome.status === 'max_steps_exceeded') process.exitCode = 1
       } finally {
-        process.off('SIGINT', onSig)
-        process.off('SIGTERM', onSig)
+        process.off('SIGINT', onSignal)
+        process.off('SIGTERM', onSignal)
       }
       return
     }
 
     // Interactive REPL mode
-    const session = createAgentSession({
-      endpoint: gateway.base,
-      token: gateway.token,
-      model: selected.id,
-      modelInfo: selected,
-      thinking: values.thinking,
-      systemPrompt: runtime.systemPrompt,
-      registry: runtime.registry,
-      maxSteps,
-    })
+    const session = createAgentSession({ ...baseLoopOptions, maxSteps })
 
     const toolCount = runtime.registry.list().length
     logStream.write(
@@ -514,8 +427,8 @@ async function handleAgentCommand(args) {
         continue
       }
       if (trimmed === '/tools') {
-        for (const t of runtime.registry.list()) {
-          logStream.write(`  [${t.category}] ${t.name} (${t.readOnly ? 'read-only' : t.gate})\n`)
+        for (const tool of runtime.registry.list()) {
+          logStream.write(`  [${tool.category}] ${tool.name} (${tool.readOnly ? 'read-only' : tool.gate})\n`)
         }
         continue
       }
@@ -556,9 +469,7 @@ function resolveBackendUrls() {
   const bridgeConfigFile = join(homedir(), '.gemini-web-bridge', 'config.json')
   let bridgeConfig = null
   try {
-    if (existsSync(bridgeConfigFile)) {
-      bridgeConfig = JSON.parse(readFileSync(bridgeConfigFile, 'utf8'))
-    }
+    if (existsSync(bridgeConfigFile)) bridgeConfig = JSON.parse(readFileSync(bridgeConfigFile, 'utf8'))
   } catch {}
   const { GEMINI_WEB_BASE_URL: envBase, GEMINI_WEB_API_KEY: envKey } = process.env
   if (envKey && !envBase) throw new Error('Set GEMINI_WEB_BASE_URL explicitly when using GEMINI_WEB_API_KEY.')
@@ -588,6 +499,17 @@ async function hotRefreshInstalledBridge(bridgeConfig) {
   }
 }
 
+function backendFetch(origin, path, { timeout = 4000, method = 'GET', body } = {}) {
+  const hasBody = body !== undefined
+  return fetch(origin + path, {
+    method,
+    headers: { Origin: origin, ...(hasBody && { 'Content-Type': 'application/json' }) },
+    ...(hasBody && { body: JSON.stringify(body) }),
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeout),
+  })
+}
+
 async function fetchBackendAuthSnapshot({ origin, v1Url, isLoopback, envKey }) {
   let readyz = null
   try {
@@ -599,24 +521,21 @@ async function fetchBackendAuthSnapshot({ origin, v1Url, isLoopback, envKey }) {
   let adminLocked = false
   if (isLoopback) {
     try {
-      const res = await fetch(`${origin}/api/accounts`, {
-        headers: { Origin: origin },
-        redirect: 'error',
-        signal: AbortSignal.timeout(4000),
-      })
-      if (res.status === 401 || res.status === 403) adminLocked = true
-      else if (res.ok) {
+      const res = await backendFetch(origin, '/api/accounts')
+      if (res.status === 401 || res.status === 403) {
+        adminLocked = true
+      } else if (res.ok) {
         const data = await res.json()
         if (Array.isArray(data?.accounts)) {
-          accounts = data.accounts.map(a => ({
-            id: a.account_id,
-            email: a.email || null,
-            state: a.state || 'unknown',
-            tier: a.tier || null,
-            enabled: a.enabled !== false,
-            source: a.source || null,
-            modelCount: Array.isArray(a.models) ? a.models.length : 0,
-            lastError: a.last_error || null,
+          accounts = data.accounts.map(account => ({
+            id: account.account_id,
+            email: account.email || null,
+            state: account.state || 'unknown',
+            tier: account.tier || null,
+            enabled: account.enabled !== false,
+            source: account.source || null,
+            modelCount: Array.isArray(account.models) ? account.models.length : 0,
+            lastError: account.last_error || null,
           }))
         }
       }
@@ -626,18 +545,14 @@ async function fetchBackendAuthSnapshot({ origin, v1Url, isLoopback, envKey }) {
   let models = []
   try {
     const cat = await catalog(v1Url, envKey)
-    models = cat.models.map(m => m.id)
+    models = cat.models.map(model => model.id)
   } catch {}
 
   const totalAccounts = Number.isInteger(readyz?.accounts) ? readyz.accounts : accounts.length
   const availableAccounts = Number.isInteger(readyz?.available)
     ? readyz.available
-    : accounts.filter(a => a.state === 'available' || a.state === 'ready').length
-  const sessionMode = availableAccounts > 0
-    ? 'authenticated'
-    : totalAccounts > 0
-      ? 'auth_required'
-      : 'guest'
+    : accounts.filter(account => account.state === 'available' || account.state === 'ready').length
+  const sessionMode = availableAccounts > 0 ? 'authenticated' : totalAccounts > 0 ? 'auth_required' : 'guest'
 
   return {
     backendOrigin: origin,
@@ -654,46 +569,20 @@ async function fetchBackendAuthSnapshot({ origin, v1Url, isLoopback, envKey }) {
 }
 
 function openBrowserUrl(url) {
-  if (process.platform === 'darwin') {
-    const child = spawn('open', [url], { stdio: 'ignore', detached: true })
-    child.unref()
-    return
-  }
-  if (process.platform === 'win32') {
-    const child = spawn('cmd.exe', ['/d', '/s', '/c', 'start', '', url], { stdio: 'ignore', detached: true, windowsHide: true })
-    child.unref()
-    return
-  }
-  const child = spawn('xdg-open', [url], { stdio: 'ignore', detached: true })
-  child.unref()
+  const platform = process.platform
+  const [command, args] = platform === 'win32'
+    ? ['cmd.exe', ['/d', '/s', '/c', 'start', '', url]]
+    : platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]]
+  spawn(command, args, {
+    stdio: 'ignore',
+    detached: true,
+    ...(platform === 'win32' && { windowsHide: true }),
+  }).unref()
 }
 
 async function handleAuthCommand(args) {
-  let sub = 'status'
-  let flagArgs = args
-  if (args[0] && !args[0].startsWith('-')) {
-    sub = args[0]
-    flagArgs = args.slice(1)
-  }
-  if (!['status', 'login', 'cookie', 'verify'].includes(sub)) {
-    throw new Error(agentUsage)
-  }
-
-  const { values, positionals } = parseArgs({
-    args: flagArgs,
-    allowPositionals: true,
-    options: {
-      help: { type: 'boolean', short: 'h' },
-      json: { type: 'boolean' },
-      account: { type: 'string' },
-      file: { type: 'string' },
-      stdin: { type: 'boolean' },
-      wait: { type: 'boolean' },
-      'no-wait': { type: 'boolean' },
-      timeout: { type: 'string' },
-    },
-  })
-
+  const { sub, flagArgs } = parseSubcommand(args, ['status', 'login', 'cookie', 'verify'], 'status')
+  const { values, positionals } = parseArgs({ args: flagArgs, allowPositionals: true, options: authOptions })
   if (values.help) {
     console.log(agentUsage)
     return
@@ -706,17 +595,14 @@ async function handleAuthCommand(args) {
 
   if (sub === 'status') {
     const snap = await fetchBackendAuthSnapshot(ctx)
-    if (values.json) {
-      console.log(JSON.stringify(snap, null, 2))
-      return
-    }
+    if (values.json) return emitJson(snap)
     console.log(`Backend:        ${snap.backendOrigin} (${snap.online ? (snap.version || 'online') : 'offline'})`)
     console.log(`Session Mode:   ${snap.sessionMode} (${snap.availableAccounts}/${snap.totalAccounts} account(s) active)`)
     console.log(`Vision Uploads: ${snap.visionUploadsReady ? 'Ready (native inline image & PDF inspection active)' : 'Guest Fallback (inline media auto-downgraded to text metadata until signed in)'}`)
-    for (const acc of snap.accounts) {
-      const detail = [acc.email, acc.tier && `tier=${acc.tier}`, `state=${acc.state}`, acc.lastError && `error="${acc.lastError}"`]
+    for (const account of snap.accounts) {
+      const detail = [account.email, account.tier && `tier=${account.tier}`, `state=${account.state}`, account.lastError && `error="${account.lastError}"`]
         .filter(Boolean).join(', ')
-      console.log(`Account:        ${acc.id} (${detail})`)
+      console.log(`Account:        ${account.id} (${detail})`)
     }
     console.log(`Active Models:  ${snap.models.length ? snap.models.join(', ') : 'none'}`)
     return
@@ -728,30 +614,26 @@ async function handleAuthCommand(args) {
 
   if (sub === 'verify') {
     const before = await fetchBackendAuthSnapshot(ctx)
-    const targets = values.account
-      ? [values.account]
-      : before.accounts.map(a => a.id)
+    const targets = values.account ? [values.account] : before.accounts.map(account => account.id)
     if (!targets.length) {
       throw new Error('No registered accounts found on the backend. Run "auth login" or "auth cookie" to import an account.')
     }
     const results = []
     for (const id of targets) {
-      const res = await fetch(`${ctx.origin}/api/accounts/${encodeURIComponent(id)}/verify`, {
+      const res = await backendFetch(ctx.origin, `/api/accounts/${encodeURIComponent(id)}/verify`, {
         method: 'POST',
-        headers: { Origin: ctx.origin },
-        redirect: 'error',
-        signal: AbortSignal.timeout(15_000),
+        timeout: 15_000,
       })
-      const body = await res.json().catch(() => ({}))
+      const body = await readJson(res)
       results.push({ id, ok: res.ok, status: res.status, state: body?.account?.state ?? null, error: body?.error?.message ?? null })
     }
     const refreshedModels = await hotRefreshInstalledBridge(ctx.bridgeConfig)
     const after = await fetchBackendAuthSnapshot(ctx)
     if (values.json) {
-      console.log(JSON.stringify({ ok: after.availableAccounts > 0, results, refreshedModels, snapshot: after }, null, 2))
+      emitJson({ ok: after.availableAccounts > 0, results, refreshedModels, snapshot: after })
     } else {
-      for (const r of results) {
-        console.log(`Verify ${r.id}: ${r.ok ? `OK (${r.state})` : `Failed (${r.error || 'HTTP ' + r.status})`}`)
+      for (const result of results) {
+        console.log(`Verify ${result.id}: ${result.ok ? `OK (${result.state})` : `Failed (${result.error || 'HTTP ' + result.status})`}`)
       }
       if (refreshedModels) console.log(`Bridge gateway hot-refreshed (${refreshedModels.length} models).`)
     }
@@ -775,45 +657,39 @@ async function handleAuthCommand(args) {
     let updatedInPlace = false
 
     if (targetId) {
-      const res = await fetch(`${ctx.origin}/api/accounts/${encodeURIComponent(targetId)}/cookie`, {
+      const res = await backendFetch(ctx.origin, `/api/accounts/${encodeURIComponent(targetId)}/cookie`, {
         method: 'POST',
-        headers: { Origin: ctx.origin, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cookies: rawCookies }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(25_000),
+        body: { cookies: rawCookies },
+        timeout: 25_000,
       })
       if (res.ok) {
         updatedInPlace = true
       } else if (values.account) {
-        const errBody = await res.json().catch(() => ({}))
+        const errBody = await readJson(res)
         throw new Error(errBody?.error?.message || `Failed to update cookie for ${targetId} (HTTP ${res.status})`)
       }
     }
 
     if (!updatedInPlace) {
-      const discRes = await fetch(`${ctx.origin}/api/accounts/import/cookie/discover`, {
+      const discRes = await backendFetch(ctx.origin, '/api/accounts/import/cookie/discover', {
         method: 'POST',
-        headers: { Origin: ctx.origin, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cookies: rawCookies }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(25_000),
+        body: { cookies: rawCookies },
+        timeout: 25_000,
       })
-      const discBody = await discRes.json().catch(() => ({}))
+      const discBody = await readJson(discRes)
       if (!discRes.ok || !Array.isArray(discBody?.accounts) || !discBody.accounts.length) {
         throw new Error(discBody?.error?.message || 'Could not discover any signed-in Google account from the provided cookies.')
       }
-      const impRes = await fetch(`${ctx.origin}/api/accounts/import/cookie`, {
+      const impRes = await backendFetch(ctx.origin, '/api/accounts/import/cookie', {
         method: 'POST',
-        headers: { Origin: ctx.origin, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           cookies: rawCookies,
-          accounts: discBody.accounts.map(a => ({ email: a.email, auth_user: a.auth_user ?? 0 })),
-        }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(25_000),
+          accounts: discBody.accounts.map(account => ({ email: account.email, auth_user: account.auth_user ?? 0 })),
+        },
+        timeout: 25_000,
       })
       if (!impRes.ok) {
-        const impErr = await impRes.json().catch(() => ({}))
+        const impErr = await readJson(impRes)
         throw new Error(impErr?.error?.message || `Cookie import failed (HTTP ${impRes.status})`)
       }
       for (let i = 0; i < 20; i++) {
@@ -829,7 +705,7 @@ async function handleAuthCommand(args) {
       throw new Error('Cookies were submitted, but no account reached available state. Check the cookies include __Secure-1PSID and SAPISID for an active Gemini session.')
     }
     if (values.json) {
-      console.log(JSON.stringify({ ok: true, updatedInPlace, refreshedModels, snapshot: after }, null, 2))
+      emitJson({ ok: true, updatedInPlace, refreshedModels, snapshot: after })
     } else {
       console.log(`Authenticated session ready (${after.availableAccounts}/${after.totalAccounts} account(s) active; ${after.models.length} models unlocked).`)
       if (refreshedModels) console.log(`Installed Bridge gateway hot-refreshed: ${refreshedModels.join(', ')}`)
@@ -845,26 +721,22 @@ async function handleAuthCommand(args) {
     throw new Error('--timeout must be between 1 and 3600 seconds')
   }
   openBrowserUrl(consoleUrl)
-  if (!values.json) {
-    console.log(`Opened Gemini Web backend console: ${consoleUrl}`)
-  }
+  if (!values.json) console.log(`Opened Gemini Web backend console: ${consoleUrl}`)
   if (!waitForReady) {
-    if (values.json) console.log(JSON.stringify({ opened: consoleUrl, waited: false }, null, 2))
+    if (values.json) emitJson({ opened: consoleUrl, waited: false })
     return
   }
-  if (!values.json) {
-    console.log(`Waiting up to ${timeoutSec}s for an authenticated Google account session...`)
-  }
+  if (!values.json) console.log(`Waiting up to ${timeoutSec}s for an authenticated Google account session...`)
   const deadline = Date.now() + timeoutSec * 1000
   while (Date.now() < deadline) {
     const snap = await fetchBackendAuthSnapshot(ctx)
     if (snap.availableAccounts > 0) {
       const refreshedModels = await hotRefreshInstalledBridge(ctx.bridgeConfig)
       if (values.json) {
-        console.log(JSON.stringify({ ok: true, opened: consoleUrl, refreshedModels, snapshot: snap }, null, 2))
+        emitJson({ ok: true, opened: consoleUrl, refreshedModels, snapshot: snap })
       } else {
         console.log(`Sign-in detected! Active models (${snap.models.length}): ${snap.models.join(', ')}`)
-        if (refreshedModels) console.log(`Installed Bridge gateway hot-refreshed.`)
+        if (refreshedModels) console.log('Installed Bridge gateway hot-refreshed.')
       }
       return
     }
@@ -873,12 +745,17 @@ async function handleAuthCommand(args) {
   throw new Error(`Timed out after ${timeoutSec}s waiting for an active account at ${consoleUrl}`)
 }
 
+const HANDLERS = new Map([
+  ['tools', handleToolsCommand],
+  ['auth', handleAuthCommand],
+  ['mcp-serve', handleMcpServe],
+  ['agent', handleAgentCommand],
+])
+
 export async function runAgentCli(subcommand, args) {
-  if (subcommand === 'tools') return handleToolsCommand(args)
-  if (subcommand === 'auth') return handleAuthCommand(args)
-  if (subcommand === 'mcp-serve') return handleMcpServe(args)
-  if (subcommand === 'agent') return handleAgentCommand(args)
-  throw new Error(`Unknown subcommand: ${subcommand}\n\n${agentUsage}`)
+  const handler = HANDLERS.get(subcommand)
+  if (!handler) throw new Error(`Unknown subcommand: ${subcommand}\n\n${agentUsage}`)
+  return handler(args)
 }
 
 export { ALL_SUITES }
