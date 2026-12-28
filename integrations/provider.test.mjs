@@ -315,3 +315,99 @@ test('a failed cooldown retry ends with a sanitized SSE error', { timeout: 5000 
   assert.match(text, /503.*Retry after 5 seconds/)
   assert.doesNotMatch(text, /private|\[DONE\]/)
 })
+
+test('invalid completions include HTTP 502 for client auto-retry without leaking details', async t => {
+  const { send } = await localGateway(t, (req, res) => {
+    res.end(event({ role: 'assistant', reasoning_content: 'thinking...' }) + 'data: {"error":{"message":"private parser error"}}\n\n')
+  })
+  const text = await (await send({ ...request, stream: true })).text()
+  assert.match(text, /HTTP 502/)
+  assert.doesNotMatch(text, /private parser error/)
+})
+
+test('older inline images in history are pruned to the newest attachment budget', async t => {
+  let received = ''
+  const { send } = await localGateway(t, async (req, res) => {
+    req.setEncoding('utf8')
+    for await (const chunk of req) received += chunk
+    res.end(event({ content: 'ok' }, 'stop') + done)
+  })
+  const img = tag => ({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + Buffer.from(tag).toString('base64') } })
+  const messages = [1, 2, 3, 4, 5].map(n => ({
+    role: 'user',
+    content: [{ type: 'text', text: 'turn ' + n }, img('img-' + n)],
+  }))
+  const response = await send({ ...request, stream: true, messages })
+  assert.equal(response.status, 200)
+  const forwarded = JSON.parse(received)
+  const keptImages = forwarded.messages.flatMap(m => m.content.filter(p => p.type === 'image_url'))
+  assert.equal(keptImages.length, 3)
+  assert.equal(forwarded.messages[0].content.some(p => p.type === 'image_url'), false)
+  assert.equal(forwarded.messages[1].content.some(p => p.type === 'image_url'), false)
+  assert.equal(forwarded.messages[2].content.some(p => p.type === 'image_url'), true)
+  assert.equal(forwarded.messages[4].content.some(p => p.type === 'image_url'), true)
+})
+
+test('attachment 502 errors retry once without inline images and succeed', async t => {
+  const seen = []
+  const { send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const body = JSON.parse(raw)
+    seen.push(body)
+    if (seen.length === 1) {
+      return res.writeHead(502, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        error: { message: '处理附件时官网没有返回数据，状态码 8' },
+      }))
+    }
+    res.end(event({ content: 'recovered' }, 'stop') + done)
+  })
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'check' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }]
+  const text = await (await send({ ...request, stream: true, messages })).text()
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0].messages[0].content.some(p => p.type === 'image_url'), true)
+  assert.equal(seen[1].messages[0].content.some(p => p.type === 'image_url'), false)
+  assert.match(text, /recovered/)
+})
+
+test('attachment 502 inside SSE after keepalive ping still falls back without inline images', async t => {
+  const seen = []
+  const { send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const body = JSON.parse(raw)
+    seen.push(body)
+    if (seen.length === 1) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write(': ping\n\n')
+      await new Promise(resolve => setTimeout(resolve, 20))
+      return res.end('data: ' + JSON.stringify({ error: { message: '处理附件时官网没有返回数据，状态码 8' } }) + '\n\n')
+    }
+    res.end(event({ content: 'recovered-after-ping' }, 'stop') + done)
+  })
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'check' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }]
+  const text = await (await send({ ...request, stream: true, messages })).text()
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0].messages[0].content.some(p => p.type === 'image_url'), true)
+  assert.equal(seen[1].messages[0].content.some(p => p.type === 'image_url'), false)
+  assert.match(text, /recovered-after-ping/)
+})
+
+test('stale inline images older than recent message window are pruned automatically', async t => {
+  let received = ''
+  const { send } = await localGateway(t, async (req, res) => {
+    req.setEncoding('utf8')
+    for await (const chunk of req) received += chunk
+    res.end(event({ content: 'ok' }, 'stop') + done)
+  })
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'old' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] },
+    ...Array.from({ length: 8 }, (_, i) => ({ role: 'user', content: 'turn ' + i })),
+  ]
+  const response = await send({ ...request, stream: true, messages })
+  assert.equal(response.status, 200)
+  const forwarded = JSON.parse(received)
+  assert.equal(forwarded.messages[0].content.some(p => p.type === 'image_url'), false)
+})
