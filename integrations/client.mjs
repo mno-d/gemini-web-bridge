@@ -15,7 +15,8 @@ export function windowsClient(name, path = process.env.PATH) {
     if (!existsSync(manifest)) continue
     const { bin } = JSON.parse(readFileSync(manifest, 'utf8'))
     const script = typeof bin === 'string' ? bin : bin?.[name]
-    if (script && existsSync(join(root, script))) return [process.execPath, join(root, script)]
+    const resolved = join(root, script)
+    if (script && existsSync(resolved)) return /\.exe$/i.test(resolved) ? [resolved] : [process.execPath, resolved]
   }
 }
 

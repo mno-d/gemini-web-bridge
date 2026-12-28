@@ -20,6 +20,7 @@ class MissingResponse extends Error {}
 class ContextOverflow extends Error {}
 class OutputLimit extends Error {}
 class TruncatedStream extends Error {}
+class AttachmentError extends Unavailable {}
 class RateLimit extends Error {
   constructor(retry) {
     super('Model endpoint returned HTTP 429.' + (retry ? ` Please try again in ${retry}s.` : ''))
@@ -29,6 +30,83 @@ class RateLimit extends Error {
 
 function isContextError(error) {
   return ['context_length_exceeded', 'context_window_exceeded'].includes(error?.code)
+}
+
+function isAttachmentErrorText(text) {
+  return typeof text === 'string' && /附件|attachment|状态码\s*8/i.test(text)
+}
+
+function inlineMediaLimits() {
+  const rawCount = process.env.GEMINI_WEB_MAX_HISTORY_IMAGES
+  const rawBytes = process.env.GEMINI_WEB_MAX_HISTORY_IMAGE_BYTES
+  const rawAge = process.env.GEMINI_WEB_MAX_HISTORY_IMAGE_AGE_MESSAGES
+  const maxImages = rawCount != null && /^\d+$/.test(rawCount) ? Number(rawCount) : 3
+  const maxMediaBytes = rawBytes != null && /^[1-9]\d*$/.test(rawBytes) ? Number(rawBytes) : 3 * 1024 * 1024
+  const maxAgeMessages = rawAge != null && /^\d+$/.test(rawAge) ? Number(rawAge) : 8
+  return { maxImages, maxMediaBytes, maxAgeMessages }
+}
+
+function isInlineMediaPart(part) {
+  return part?.type === 'image_url' || part?.type === 'input_image' || part?.type === 'file'
+}
+
+function estimateInlineMediaBytes(part) {
+  const raw = part?.type === 'file'
+    ? (part.file?.file_data ?? part.file_data ?? '')
+    : (typeof part?.image_url === 'string' ? part.image_url : part?.image_url?.url ?? '')
+  if (typeof raw !== 'string' || !raw) return 0
+  if (raw.startsWith('data:')) {
+    const comma = raw.indexOf(',')
+    return comma >= 0 ? Math.floor((raw.length - comma - 1) * 0.75) : raw.length
+  }
+  return Buffer.byteLength(raw)
+}
+
+function pruneInlineMedia(messages, { maxImages, maxMediaBytes, maxAgeMessages = Infinity, reason }) {
+  if (!Array.isArray(messages)) return { changed: false, messages, kept: 0, omitted: 0 }
+  const minMessageIndex = Number.isFinite(maxAgeMessages) ? Math.max(0, messages.length - maxAgeMessages) : 0
+  const locations = []
+  for (let m = 0; m < messages.length; m++) {
+    const content = messages[m]?.content
+    if (!Array.isArray(content)) continue
+    for (let p = 0; p < content.length; p++) {
+      if (isInlineMediaPart(content[p])) {
+        locations.push({ m, p, bytes: estimateInlineMediaBytes(content[p]) })
+      }
+    }
+  }
+  if (!locations.length) return { changed: false, messages, kept: 0, omitted: 0 }
+  const keep = new Set()
+  let kept = 0
+  let keptBytes = 0
+  for (let i = locations.length - 1; i >= 0; i--) {
+    const loc = locations[i]
+    if (loc.m < minMessageIndex) continue
+    if (kept < maxImages && (kept === 0 || keptBytes + loc.bytes <= maxMediaBytes)) {
+      keep.add(`${loc.m}:${loc.p}`)
+      kept++
+      keptBytes += loc.bytes
+    }
+  }
+  const omitted = locations.length - kept
+  if (!omitted) return { changed: false, messages, kept, omitted: 0 }
+  const nextMessages = messages.map((msg, m) => {
+    if (!Array.isArray(msg?.content)) return msg
+    let removedHere = 0
+    const nextContent = []
+    for (let p = 0; p < msg.content.length; p++) {
+      const part = msg.content[p]
+      if (isInlineMediaPart(part) && !keep.has(`${m}:${p}`)) {
+        removedHere++
+      } else {
+        nextContent.push(part)
+      }
+    }
+    if (!removedHere) return msg
+    nextContent.push({ type: 'text', text: `[${removedHere} ${reason}]` })
+    return { ...msg, content: nextContent }
+  })
+  return { changed: true, messages: nextMessages, kept, omitted }
 }
 
 function reasoningLevel(request) {
@@ -50,6 +128,9 @@ function checkMetadata(reply, request) {
     throw new RateLimit(/Please try again in ([1-9]\d{0,8})s\.$/.exec(reply.error.message)?.[1])
   }
   if (isContextError(reply.error)) throw new ContextOverflow(contextError.message)
+  if (reply.error && isAttachmentErrorText(reply.error.message)) {
+    throw new AttachmentError('HTTP 502', 502, 'Model endpoint returned HTTP 502')
+  }
   const effort = request.reasoning_effort ?? reasoningLevel(request) ?? request.extra_body?.google?.thinking_config?.thinking_level
   if (reply.error || (reply.model != null && reply.model !== request.model) ||
       (effort != null && ((reply.thinking_level != null && reply.thinking_level !== effort) ||
@@ -413,12 +494,26 @@ async function readCompletionRequest(req, res, models, effort, refresh) {
       (override != null && override !== level) || (config?.thinking_budget != null && level != null)) {
     return fail(res, 400, 'Unknown model or unsupported thinking level')
   }
+  let bodyMutated = false
+  let hasInlineMedia = false
+  if (!responses && Array.isArray(request.messages)) {
+    const pruned = pruneInlineMedia(request.messages, {
+      ...inlineMediaLimits(),
+      reason: 'earlier inline image(s) omitted to stay within attachment limits',
+    })
+    hasInlineMedia = pruned.kept > 0
+    if (pruned.changed) {
+      request.messages = pruned.messages
+      bodyMutated = true
+    }
+  }
   if (effort || (responses && other != null && reasoning == null)) {
     if (responses) {
       request.reasoning = typeof request.reasoning === 'string' ? { effort: level } : { ...request.reasoning, effort: level }
     } else request.reasoning_effort = effort
-    body = JSON.stringify(request)
+    bodyMutated = true
   }
+  if (bodyMutated) body = JSON.stringify(request)
   // Preserve the resolved level for validation and metrics after dropping the input history.
   if (level != null) request.reasoning_effort = level
   const stateful = !!(request.previous_response_id || request.conversation || request.conversation_id || request.store ||
@@ -427,15 +522,17 @@ async function readCompletionRequest(req, res, models, effort, refresh) {
   delete request.messages
   delete request.input
   const budget = Math.min(Number(req.headers['x-gwb-wait']) || 0, 7200)
-  return { body, request, responses, model, budget, stateful, sentData: false }
+  return { body, request, responses, model, budget, stateful, hasInlineMedia, strippedMedia: false, sentData: false }
 }
 
 async function handleHttpError(response, completion) {
   const { status } = response
   const unavailable = [502, 503, 504].includes(status)
   let transient = unavailable
+  let rawErrorText = null
   if (unavailable || [400, 404, 413, 422].includes(status)) {
     const text = await readText(responseChunks(response.body, 64 * 1024)).catch(() => null)
+    rawErrorText = text
     let detail
     if (text === null) transient = false
     else if (text.trim()) {
@@ -458,6 +555,9 @@ async function handleHttpError(response, completion) {
   const retry = [429, 503].includes(status) && /^[1-9]\d{0,8}$/.test(header) ? header : undefined
   if (status === 429 && retry) throw new RateLimit(retry)
   const message = 'Model endpoint returned HTTP ' + status + (retry ? '. Retry after ' + retry + ' seconds.' : '')
+  if (status === 502 && completion.hasInlineMedia && !completion.strippedMedia && isAttachmentErrorText(rawErrorText)) {
+    throw new AttachmentError('HTTP 502', status, message, retry)
+  }
   const Failure = unavailable && transient ? Unavailable : EndpointError
   throw new Failure('HTTP ' + status, status, message, retry)
 }
@@ -596,10 +696,28 @@ export async function openProvider(url, key, models, {
       try {
         await forward(completion, res, signal, trace, primary)
       } catch (error) {
-        if (!canRetryCooldown(error, completion)) throw error
-        await waitForCooldown(error.retry, request.model, res, signal)
-        trace.retry()
-        await forward(completion, res, signal, trace, primary)
+        if (error instanceof AttachmentError && completion.hasInlineMedia && !completion.responses && !completion.sentData && (request.stream || !res.headersSent) && !completion.strippedMedia) {
+          const parsed = JSON.parse(typeof completion.body === 'string' ? completion.body : completion.body.toString('utf8'))
+          const stripped = pruneInlineMedia(parsed.messages, {
+            maxImages: 0,
+            maxMediaBytes: 0,
+            reason: 'inline image(s) omitted after upstream attachment failure',
+          })
+          if (!stripped.changed) throw error
+          report('attachment_fallback', request.model)
+          parsed.messages = stripped.messages
+          completion.body = JSON.stringify(parsed)
+          completion.hasInlineMedia = false
+          completion.strippedMedia = true
+          completion.started = false
+          trace.retry()
+          await forward(completion, res, signal, trace, primary)
+        } else {
+          if (!canRetryCooldown(error, completion)) throw error
+          await waitForCooldown(error.retry, request.model, res, signal)
+          trace.retry()
+          await forward(completion, res, signal, trace, primary)
+        }
       }
       finish('success')
     } catch (error) {
@@ -645,7 +763,7 @@ export async function openProvider(url, key, models, {
       : error instanceof TruncatedStream ? 'truncated_stream' : 'invalid_or_interrupted_response'
     report(reason, modelId)
     fail(res, 502, error instanceof OutputLimit ? 'Tool call exceeded the output limit. Split the operation into smaller steps.'
-      : 'Model endpoint failed or returned an invalid completion')
+      : 'Model endpoint returned HTTP 502: failed or invalid completion')
     return reason
   }
 
