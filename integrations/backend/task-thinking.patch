@@ -1996,6 +1996,47 @@ diff --git a/internal/adapter/errors.go b/internal/adapter/errors.go
 +	if code := openAIUpstreamCode(err); code == "rate_limit_exceeded" || code == "context_length_exceeded" || code == "invalid_prompt" || code == "unverified_delivery" {
  		return code
  	}
+diff --git a/internal/adapter/hedge.go b/internal/adapter/hedge.go
+index d16e1c5..e60cb08 100644
+--- a/internal/adapter/hedge.go
++++ b/internal/adapter/hedge.go
+@@ -383,7 +383,6 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
+ 					Code:       http.StatusGatewayTimeout,
+ 					Message:    late.Error(),
+ 					Retryable:  true,
+-					Cause:      late,
+ 				}
+ 			}
+ 		}
+diff --git a/internal/adapter/hedge_test.go b/internal/adapter/hedge_test.go
+new file mode 100644
+index 0000000..788bb12
+--- /dev/null
++++ b/internal/adapter/hedge_test.go
+@@ -0,0 +1,23 @@
++package adapter
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
++)
++
++// With a single account, only a transient failure is regenerated on that account.
++func TestFirstEventTimeoutIsTransient(t *testing.T) {
++	SetFirstEventTimeout(20 * time.Millisecond)
++	t.Cleanup(func() { SetFirstEventTimeout(0) })
++	stalled := func(ctx context.Context, _ *gemini.Client, _ string, _ func(gemini.Event) error) (generationResult, error) {
++		<-ctx.Done()
++		return generationResult{}, ctx.Err()
++	}
++	_, _, err := raceFirstEvent(t.Context(), nil, "fixture", nil, "account", func() {}, false, stalled, func(gemini.Event) error { return nil }, nil)
++	if !gemini.TransientError(err) {
++		t.Fatalf("a first event timeout must be retried, got %v", err)
++	}
++}
 diff --git a/internal/adapter/history.go b/internal/adapter/history.go
 --- a/internal/adapter/history.go
 +++ b/internal/adapter/history.go
