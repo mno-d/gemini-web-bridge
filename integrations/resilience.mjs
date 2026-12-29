@@ -83,11 +83,12 @@ export function createUploadPacer({ window = 3600000, interval = 90000, patience
       while (deferred.size > maxDeferred) deferred.delete(deferred.keys().next().value)
     },
     // Returns the delay before the reserved slot, or undefined if it is too far away.
-    reserve(canWait, waitMs = 0) {
+    reserve(canWait, waitMs = 0, strictBudget = false) {
       const now = performance.now()
       const delay = Math.max(0, Math.ceil(nextSlot - now))
       const remaining = Math.max(0, Math.ceil(limitedUntil - now))
-      const limit = canWait && patience > 0 ? Math.min(remaining, Math.max(patience, waitMs)) : 0
+      const budget = strictBudget ? waitMs : Math.max(patience, waitMs)
+      const limit = canWait && patience > 0 ? Math.min(remaining, budget) : 0
       if (delay > limit) return
       nextSlot = now + delay + interval
       return delay

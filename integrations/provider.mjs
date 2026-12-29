@@ -791,8 +791,13 @@ export async function openProvider(url, key, models, {
           let unseen = entries.filter(entry => entry.unseen)
           let hasSlot = false
           if (unseen.length) {
-            const remainingWaitMs = Math.max(0, completion.budget * 1000 - (completion.spentWaitMs ?? 0))
-            const ms = completion.attachmentFailures > 1 ? undefined : uploads.reserve(canWait, remainingWaitMs)
+            const maxRetries = canWait ? (completion.budget > 0 ? 4 : 1) : 0
+            const spentMs = completion.spentWaitMs ?? 0
+            const remainingWaitMs = Math.max(0, completion.budget * 1000 - spentMs)
+            const strictBudget = completion.attachmentFailures > 1 || (completion.budget > 0 && spentMs > 0)
+            const ms = completion.attachmentFailures > maxRetries
+              ? undefined
+              : uploads.reserve(canWait, remainingWaitMs, strictBudget)
             if (ms === undefined) report('attachment_fallback', request.model)
             else {
               hasSlot = true

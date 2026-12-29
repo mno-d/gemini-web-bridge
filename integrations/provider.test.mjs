@@ -1083,3 +1083,86 @@ test('metrics estimatedInput reflects limited-window media omission and post-coo
   const restoredEstimate = (await metrics()).recent[0].estimatedInput
   assert.ok(restoredEstimate > 1000, `expected restored estimatedInput > 1000, got ${restoredEstimate}`)
 })
+
+test('X-GWB-Wait retries across multiple upload rejections within the remaining budget and delivers the image in the same turn', { timeout: 5000 }, async t => {
+  const { headers, seen, ask } = await limitedGateway(t, 3, { interval: 120, patience: 100, window: 5000 })
+  headers['X-GWB-Wait'] = '2'
+  const text = await ask([{ role: 'user', content: [image] }])
+  assert.match(text, /answered/)
+  assert.deepEqual(seen.map(s => s.images), [1, 1, 1, 1])
+  for (let i = 1; i < seen.length; i++) {
+    assert.ok(seen[i].at - seen[i - 1].at >= 110, `retry ${i} waits for its upload slot`)
+  }
+})
+
+test('multi-slot attachment retries stop once the remaining X-GWB-Wait budget or 4-retry cap is exhausted and queue the image for resend', { timeout: 6000 }, async t => {
+  const budgeted = await limitedGateway(t, Infinity, { interval: 200, patience: 600, window: 10000 })
+  budgeted.headers['X-GWB-Wait'] = '0.52'
+  const history = [{ role: 'user', content: [image] }]
+  assert.match(await budgeted.ask(history), /answered/)
+  assert.deepEqual(budgeted.seen.map(s => s.images), [1, 1, 1, 0])
+  assert.ok(budgeted.seen[1].at - budgeted.seen[0].at >= 185, 'first retry waits for its upload slot')
+  assert.ok(budgeted.seen[2].at - budgeted.seen[1].at >= 185, 'second retry waits for its upload slot')
+  assert.ok(budgeted.seen[3].at - budgeted.seen[2].at < 120, 'third retry stops when the slot exceeds the remaining budget')
+  await new Promise(resolve => setTimeout(resolve, 260))
+  const followUp = [...history, { role: 'assistant', content: 'answered' }, { role: 'user', content: 'next' }]
+  assert.match(await budgeted.ask(followUp), /answered/)
+  assert.deepEqual(budgeted.seen.slice(4).map(s => s.images), [1, 1, 1, 0])
+  assert.ok(budgeted.seen[4].at - budgeted.seen[3].at >= 185, 'deferred image takes the next slot on a later turn')
+
+  const capped = await limitedGateway(t, Infinity, { interval: 20 })
+  capped.headers['X-GWB-Wait'] = '60'
+  assert.match(await capped.ask([{ role: 'user', content: [image] }]), /answered/)
+  assert.deepEqual(capped.seen.map(s => s.images), [1, 1, 1, 1, 1, 0])
+})
+
+test('non-streaming and Responses requests with X-GWB-Wait still drop an image after the first rejection', { timeout: 5000 }, async t => {
+  const seen = []
+  const { gateway, headers, send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const parsed = JSON.parse(raw)
+    const count = req.url === '/responses' ? responseTags(parsed).length : countImages(parsed)
+    seen.push(count)
+    if (count > 0) return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    if (req.url === '/responses') {
+      return res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        model: 'fixture', status: 'completed',
+        output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok' }] }],
+      }))
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    }))
+  }, { uploadPacing: { interval: 0, patience: 1000, window: 5000 } })
+  headers['X-GWB-Wait'] = '600'
+  assert.equal((await send({ ...request, messages: [{ role: 'user', content: [image] }] })).status, 200)
+  assert.deepEqual(seen, [1, 0])
+  const resp = await fetch(gateway.base + '/responses', {
+    method: 'POST', headers,
+    body: JSON.stringify({ model: 'fixture', input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,BBBB' }] }] }),
+  })
+  assert.equal(resp.status, 200)
+  assert.deepEqual(seen.slice(2), [1, 0])
+})
+
+test('prior wait spending prevents the first attachment retry from exceeding X-GWB-Wait via default patience', { timeout: 5000 }, async t => {
+  const seen = []
+  let step = 0
+  const { headers, send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    seen.push(countImages(JSON.parse(raw)))
+    step++
+    if (step === 1) return res.writeHead(429, { 'Retry-After': '1' }).end()
+    if (seen.at(-1) > 0) return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    res.end(event({ content: 'ok' }, 'stop') + done)
+  }, { uploadPacing: { interval: 350, patience: 2000, window: 10000 } })
+  headers['X-GWB-Wait'] = '1'
+  const start = performance.now()
+  assert.match(await (await send({ ...request, stream: true, messages: [{ role: 'user', content: [image] }] })).text(), /ok/)
+  assert.deepEqual(seen, [1, 1, 0])
+  assert.ok(performance.now() - start < 1300, 'did not sleep an extra 350ms past the 1s X-GWB-Wait budget')
+})

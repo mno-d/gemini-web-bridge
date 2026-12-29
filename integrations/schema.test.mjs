@@ -97,6 +97,8 @@ test('combinators and conditional schemas', () => {
   ok(cond, { kind: 'web', url: 'u' })
   bad(cond, { kind: 'file' }, /required property "path"/)
   ok({ type: 'string', nullable: true }, null)
+  ok({ type: 'string', default: null }, null)
+  bad({ type: 'string', default: 'run' }, null, /must be string/)
 })
 
 test('numeric, string and array constraints follow JSON Schema semantics', () => {

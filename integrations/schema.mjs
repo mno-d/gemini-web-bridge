@@ -76,7 +76,7 @@ function checkType(schema, value, path, ctx) {
   spend(ctx, types.length)
   const known = types.filter(type => typeof type === 'string' && Object.hasOwn(typeTests, type))
   if (known.length !== types.length) return // Unknown type names: treat the keyword as malformed.
-  if (schema.nullable === true && value === null) return // OpenAPI 3.0 style, emitted by some clients.
+  if ((schema.nullable === true || schema.default === null) && value === null) return // OpenAPI 3.0 / FastMCP style.
   if (!known.some(type => typeTests[type](value))) fail(path, 'must be ' + known.join(' or '))
 }
 
