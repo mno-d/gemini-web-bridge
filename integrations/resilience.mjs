@@ -42,29 +42,53 @@ export class Unavailable extends EndpointError {}
 // All requests share the account's upload allowance. After a rejection, hand out one upload slot per interval.
 // A rejected attempt restarts Google's interval, so keep pacing long enough not to probe the limit again and again.
 // Web2API reuses an upload for 25 minutes. Such an image needs no slot.
+// Images omitted by fallback stay deferred and take the newest-first single slot on a later turn.
 export function createUploadPacer({ window = 3600000, interval = 90000, patience = 180000, reuse = 24 * 60000 } = {}) {
+  const validName = name => typeof name === 'string' && name.length > 0
+  const maxDeferred = 256
   let limitedUntil = 0
   let nextSlot = 0
   const uploaded = new Map()
-  const reusable = name => uploaded.get(name) > performance.now()
+  const deferred = new Map()
+  const reusable = name => validName(name) && uploaded.get(name) > performance.now()
+  const pending = name => validName(name) && !reusable(name) && deferred.get(name) > performance.now()
   return {
     limited: () => performance.now() < limitedUntil,
     reusable,
+    pending,
     accepted(names, startedAt) {
-      for (const [name, until] of uploaded) if (until <= performance.now()) uploaded.delete(name)
-      for (const name of names) if (!uploaded.has(name)) uploaded.set(name, startedAt + reuse)
+      const now = performance.now()
+      for (const [name, until] of uploaded) if (until <= now) uploaded.delete(name)
+      for (const [name, until] of deferred) if (until <= now) deferred.delete(name)
+      for (const name of names) {
+        if (!validName(name)) continue
+        deferred.delete(name)
+        if (!uploaded.has(name)) uploaded.set(name, startedAt + reuse)
+      }
     },
     rejected(names) {
-      for (const name of names) uploaded.delete(name)
+      for (const name of names) if (validName(name)) uploaded.delete(name)
       const now = performance.now()
       limitedUntil = now + window
       nextSlot = Math.max(nextSlot, now + interval)
     },
+    defer(names) {
+      const now = performance.now()
+      for (const [name, until] of deferred) if (until <= now) deferred.delete(name)
+      for (const name of names) {
+        if (!validName(name) || reusable(name)) continue
+        deferred.delete(name)
+        deferred.set(name, now + window)
+      }
+      while (deferred.size > maxDeferred) deferred.delete(deferred.keys().next().value)
+    },
     // Returns the delay before the reserved slot, or undefined if it is too far away.
-    reserve(canWait) {
+    reserve(canWait, waitMs = 0) {
       const now = performance.now()
       const delay = Math.max(0, Math.ceil(nextSlot - now))
-      if (delay > (canWait ? patience : 0)) return
+      const remaining = Math.max(0, Math.ceil(limitedUntil - now))
+      const limit = canWait && patience > 0 ? Math.min(remaining, Math.max(patience, waitMs)) : 0
+      if (delay > limit) return
       nextSlot = now + delay + interval
       return delay
     },

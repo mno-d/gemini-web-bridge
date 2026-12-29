@@ -128,19 +128,52 @@ function nameInlineImages(items, responses) {
 }
 
 // Agents replay every earlier image on each turn. Only those after the last reply are new to the model.
-// Images that Web2API can reuse always stay.
-function omitMedia(completion, { seenOnly = false, reusable = () => false, reason }) {
-  const parsed = JSON.parse(completion.body), field = completion.responses ? 'input' : 'messages', items = parsed[field]
-  if (!Array.isArray(items)) return
+// Images that Web2API can reuse always stay. Deferred images stay pending until a slot accepts them or their window ends.
+const mediaNotes = {
+  queued: 'inline image(s) omitted due to upstream upload limit; queued for automatic resend on a later turn',
+  failed: 'inline image(s) omitted after upstream attachment failure',
+  earlier: 'earlier inline image(s) omitted while uploads are limited; reopen the file if needed',
+}
+const hasName = name => typeof name === 'string' && name.length > 0
+
+function classifyMedia(items, uploads) {
   const lastReply = items.findLastIndex(item => item?.role === 'assistant' || item?.type?.endsWith('_call'))
-  const pruned = pruneInlineMedia(items, {
-    keep: (part, index) => (seenOnly && index > lastReply) || reusable(part.file?.filename ?? part.filename),
-    responses: completion.responses, reason,
+  const entries = []
+  for (let m = 0; m < items.length; m++) {
+    const content = items[m]?.content
+    if (!Array.isArray(content)) continue
+    for (let p = 0; p < content.length; p++) {
+      if (!isInlineMediaPart(content[p])) continue
+      const name = content[p].file?.filename ?? content[p].filename
+      const reusable = uploads.reusable(name)
+      entries.push({ m, p, lastReply, name, reusable, unseen: !reusable && (m > lastReply || uploads.pending(name)) })
+    }
+  }
+  return entries
+}
+
+function applyMediaSelection(items, entries, keep, responses) {
+  const byLocation = new Map(entries.map(entry => [entry.m + ':' + entry.p, entry]))
+  return items.map((message, m) => {
+    const content = message?.content
+    if (!Array.isArray(content)) return message
+    let omitted = 0, queued = 0, failed = 0
+    const selected = []
+    for (let p = 0; p < content.length; p++) {
+      const part = content[p]
+      const entry = isInlineMediaPart(part) ? byLocation.get(m + ':' + p) : undefined
+      if (!entry || keep(entry)) { selected.push(part); continue }
+      omitted++
+      if (!entry.unseen) continue
+      if (hasName(entry.name)) queued++
+      else failed++
+    }
+    if (!omitted) return message
+    const note = queued ? mediaNotes.queued : failed ? mediaNotes.failed : mediaNotes.earlier
+    const type = responses ? (message.role === 'assistant' ? 'output_text' : 'input_text') : 'text'
+    selected.push({ type, text: `[${omitted} ${note}]` })
+    return { ...message, content: selected }
   })
-  completion.media = mediaNames(pruned.messages)
-  if (!pruned.changed) return
-  parsed[field] = pruned.messages
-  completion.body = JSON.stringify(parsed)
 }
 
 async function* responseChunks(body, limit, timer) {
@@ -596,8 +629,11 @@ async function readCompletionRequest(req, res, models, effort, refresh) {
   // Keep the wire body for retries, but release duplicate prompt data.
   delete request.messages
   delete request.input
-  const budget = Math.min(Number(req.headers['x-gwb-wait']) || 0, 7200)
-  return { body, request, responses, model, budget, stateful, media, thoughts, sentData: false }
+  const budget = Math.max(0, Math.min(Number(req.headers['x-gwb-wait']) || 0, 7200))
+  return {
+    body, request, responses, model, budget, stateful, media, thoughts, sentData: false,
+    originalBody: body, originalMedia: media, tracedBody: body, spentWaitMs: 0, attachmentFailures: 0,
+  }
 }
 
 async function handleHttpError(response, completion) {
@@ -651,7 +687,7 @@ function relayChat(body, completion, write, timer, trace) {
 function canRetryCooldown(error, completion) {
   if (!(error instanceof RateLimit) || !error.retry) return false
   if (completion.responses || !completion.request.stream || completion.sentData) return false
-  return Number(error.retry) <= completion.budget
+  return Number(error.retry) * 1000 <= completion.budget * 1000 - (completion.spentWaitMs ?? 0)
 }
 
 export async function openProvider(url, key, models, {
@@ -715,6 +751,7 @@ export async function openProvider(url, key, models, {
         if (choice.message.content || choice.message.tool_calls?.length || choice.message.reasoning_content ||
             choice.message.reasoning || choice.message.refusal) trace.first()
       }
+      if (endpoint === primary) uploads.accepted(completion.media, startedAt)
       json(res, 200, reply)
     } catch (error) {
       if (attempt.signal.aborted && res.writableNeedDrain) { res.destroy(); throw error }
@@ -724,37 +761,85 @@ export async function openProvider(url, key, models, {
     } finally { clearTimeout(timer); attempt.abort() }
   }
 
-  async function pause(ms, reason, modelId, res, signal) {
+  async function pause(ms, reason, modelId, res, signal, completion) {
     report(reason, modelId, new Date(Date.now() + ms).toISOString())
     if (!res.headersSent) res.setHeader('Content-Type', 'text/event-stream')
     waiting++
+    const waitStarted = performance.now()
     try {
       for (let remaining = ms; remaining > 0; remaining -= 15000) {
         await writeSSE(res, ': ping\n\n', signal)
         await delay(Math.min(15000, remaining), undefined, { signal })
       }
-    } finally { waiting-- }
+    } finally {
+      waiting--
+      completion.spentWaitMs = (completion.spentWaitMs ?? 0) + Math.max(0, performance.now() - waitStarted)
+    }
   }
 
   // Google rejects uploads once an account sends too many, then accepts about one a minute. While that lasts, send
-  // only new images, one request at a time, and drop an image only when waiting did not help.
+  // reusable images plus the newest unseen image, one request at a time. Deferred images retry on later turns.
   async function forwardPaced(completion, res, signal, trace) {
     const { request } = completion, canWait = !!request.stream && !completion.responses
-    for (let failures = 0; ; completion.started = false) {
-      const { reusable } = uploads
-      if (completion.media.length && uploads.limited()) {
-        omitMedia(completion, { seenOnly: true, reusable, reason: 'earlier inline image(s) omitted while uploads are limited; reopen the file if needed' })
-        if (!completion.media.every(reusable)) {
-          const ms = failures > 1 ? undefined : uploads.reserve(canWait)
-          if (ms === undefined) { report('attachment_fallback', request.model); omitMedia(completion, { reusable, reason: 'inline image(s) omitted after upstream attachment failure' }) }
-          else if (ms) await pause(ms, 'attachment_wait', request.model, res, signal)
+    const field = completion.responses ? 'input' : 'messages'
+    for (;; completion.started = false) {
+      let nextBody = completion.originalBody, nextMedia = completion.originalMedia
+      if (nextMedia.length && uploads.limited()) {
+        let parsed = JSON.parse(completion.originalBody)
+        if (Array.isArray(parsed[field])) {
+          let entries = classifyMedia(parsed[field], uploads)
+          let unseen = entries.filter(entry => entry.unseen)
+          let hasSlot = false
+          if (unseen.length) {
+            const remainingWaitMs = Math.max(0, completion.budget * 1000 - (completion.spentWaitMs ?? 0))
+            const ms = completion.attachmentFailures > 1 ? undefined : uploads.reserve(canWait, remainingWaitMs)
+            if (ms === undefined) report('attachment_fallback', request.model)
+            else {
+              hasSlot = true
+              if (ms > 0) {
+                parsed = null
+                await pause(ms, 'attachment_wait', request.model, res, signal, completion)
+                if (uploads.limited()) {
+                  parsed = JSON.parse(completion.originalBody)
+                  for (const entry of entries) {
+                    if (entry.reusable && !uploads.reusable(entry.name)) {
+                      entry.reusable = false
+                      entry.unseen = entry.m > entry.lastReply || uploads.pending(entry.name)
+                    }
+                  }
+                  unseen = entries.filter(entry => entry.unseen)
+                }
+              }
+            }
+          }
+          if (parsed) {
+            let keep = entry => entry.reusable
+            if (unseen.length) {
+              if (hasSlot) {
+                const newest = unseen[unseen.length - 1]
+                keep = entry => entry.reusable || entry === newest
+                uploads.defer(unseen.filter(entry => entry !== newest && (!hasName(newest.name) || entry.name !== newest.name)).map(entry => entry.name))
+              } else {
+                uploads.defer(unseen.map(entry => entry.name))
+              }
+            }
+            const selected = applyMediaSelection(parsed[field], entries, keep, completion.responses)
+            nextBody = JSON.stringify({ ...parsed, [field]: selected })
+            nextMedia = mediaNames(selected)
+          }
         }
-        if (failures) trace.retry(completion.body)
+      }
+      completion.body = nextBody
+      completion.media = nextMedia
+      if (completion.attachmentFailures || nextBody !== completion.tracedBody) {
+        trace.retry(nextBody)
+        completion.tracedBody = nextBody
       }
       try { return await forward(completion, res, signal, trace, primary) } catch (error) {
         if (!(error instanceof AttachmentError) || !completion.media.length || completion.sentData ||
             (res.headersSent && !request.stream)) throw error
-        failures++; uploads.rejected(completion.media)
+        completion.attachmentFailures++
+        uploads.rejected(completion.media)
       }
     }
   }
@@ -768,8 +853,10 @@ export async function openProvider(url, key, models, {
         await forwardPaced(completion, res, signal, trace)
       } catch (error) {
         if (!canRetryCooldown(error, completion)) throw error
-        await pause(Number(error.retry) * 1000, 'cooldown', request.model, res, signal)
-        trace.retry()
+        await pause(Number(error.retry) * 1000, 'cooldown', request.model, res, signal, completion)
+        trace.retry(completion.originalBody)
+        completion.tracedBody = completion.originalBody
+        completion.started = false
         await forwardPaced(completion, res, signal, trace)
       }
       finish('success')
@@ -779,7 +866,7 @@ export async function openProvider(url, key, models, {
       if (!unavailable || !fallback || completion.noFallback || signal.aborted || completion.started || completion.stateful || res.headersSent ||
           request.tools?.some(tool => !['function', 'custom', 'namespace'].includes(tool.type))) throw error
       report(error.reason, request.model)
-      const body = JSON.stringify({ ...JSON.parse(completion.body), model: fallback.model }); trace.fallback(body)
+      const body = JSON.stringify({ ...JSON.parse(completion.originalBody), model: fallback.model }); trace.fallback(body)
       await forward({ ...completion, body, request: { ...request, model: fallback.model } }, res, signal, trace, fallback)
     }
   }

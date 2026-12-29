@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { createServer, ServerResponse } from 'node:http'
 import test from 'node:test'
 import { createThoughtSplitter, openProvider, relayStream } from './provider.mjs'
+import { createUploadPacer } from './resilience.mjs'
 
 // Scripted failures must never use the developer's backup endpoint or recording directory.
 delete process.env.GEMINI_WEB_FALLBACK
@@ -734,4 +735,351 @@ test('repeated attachment 502 errors without inline media do not trip the circui
   const ok = await send({ ...request, stream: true })
   assert.equal(ok.status, 200)
   assert.match(await ok.text(), /still-open/)
+})
+
+const inlineImage = data => ({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + data } })
+const chatTags = body => body.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
+  .filter(p => p.type === 'file').map(p => p.file.file_data.split(',')[1])
+const responseTags = body => body.input.flatMap(item => Array.isArray(item.content) ? item.content : [])
+  .filter(p => p.type === 'input_file').map(p => p.file_data.split(',')[1])
+
+test('an image dropped after a second rejection is resent on a later Chat turn, reused, and not resurrected after the reuse window', { timeout: 8000 }, async t => {
+  const seen = []
+  let rejections = 2
+  const { send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const tags = chatTags(JSON.parse(raw))
+    seen.push({ tags, at: performance.now() })
+    if (tags.length && rejections-- > 0) {
+      return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    }
+    res.end(event({ content: 'answered' }, 'stop') + done)
+  }, { uploadPacing: { interval: 300, patience: 2000 } })
+  const ask = messages => send({ ...request, stream: true, messages }).then(res => res.text())
+  const history = [{ role: 'user', content: [{ type: 'text', text: 'look' }, inlineImage('AAAA')] }]
+  assert.match(await ask(history), /answered/)
+  assert.deepEqual(seen.map(s => s.tags), [['AAAA'], ['AAAA'], []])
+  assert.match(await ask([...history, { role: 'assistant', content: 'answered' }, { role: 'user', content: 'next' }]), /answered/)
+  assert.deepEqual(seen[3].tags, ['AAAA'])
+  assert.ok(seen[3].at - seen[2].at >= 200, 'deferred image waits for its upload slot')
+  const start = performance.now()
+  assert.match(await ask([...history, { role: 'assistant', content: 'answered' }, { role: 'user', content: 'next' },
+    { role: 'assistant', content: 'answered' }, { role: 'user', content: 'again' }]), /answered/)
+  assert.deepEqual(seen[4].tags, ['AAAA'])
+  assert.ok(performance.now() - start < 150, 'reusable image is sent without waiting')
+  const realNow = performance.now.bind(performance)
+  t.mock.method(performance, 'now', () => realNow() + 25 * 60000)
+  assert.match(await ask([...history, { role: 'assistant', content: 'answered' }, { role: 'user', content: 'next' },
+    { role: 'assistant', content: 'answered' }, { role: 'user', content: 'again' }]), /answered/)
+  assert.deepEqual(seen[5].tags, [])
+})
+
+test('an image dropped by attachment fallback is resent on a later non-streaming Responses turn and then reused', { timeout: 8000 }, async t => {
+  const seen = []
+  let rejections = 1
+  const reply = { model: 'fixture', status: 'completed', output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok-resp' }] }] }
+  const { gateway, headers } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const tags = responseTags(JSON.parse(raw))
+    seen.push({ tags, at: performance.now() })
+    if (tags.length && rejections-- > 0) {
+      return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(reply))
+  }, { uploadPacing: { interval: 80, patience: 0, reuse: 2000 } })
+  const first = [{ role: 'user', content: [{ type: 'input_text', text: 'look' }, { type: 'input_image', image_url: 'data:image/png;base64,AAAA' }] }]
+  const ask = input => fetch(gateway.base + '/responses', {
+    method: 'POST', headers, body: JSON.stringify({ model: 'fixture', input }),
+  }).then(async res => {
+    assert.equal(res.status, 200)
+    return res.json()
+  })
+  assert.equal((await ask(first)).output[0].content[0].text, 'ok-resp')
+  assert.deepEqual(seen.map(s => s.tags), [['AAAA'], []])
+  await new Promise(resolve => setTimeout(resolve, 120))
+  const history = [...first, { role: 'assistant', content: [{ type: 'output_text', text: 'ok-resp' }] },
+    { role: 'user', content: [{ type: 'input_text', text: 'next' }] }]
+  assert.equal((await ask(history)).output[0].content[0].text, 'ok-resp')
+  assert.deepEqual(seen[2].tags, ['AAAA'])
+  const followUp = [...history, { role: 'assistant', content: [{ type: 'output_text', text: 'ok-resp' }] },
+    { role: 'user', content: [{ type: 'input_text', text: 'again' }] }]
+  assert.equal((await ask(followUp)).output[0].content[0].text, 'ok-resp')
+  assert.deepEqual(seen[3].tags, ['AAAA'])
+})
+
+test('while uploads are limited only the newest unseen image takes a slot and deferred images follow on the next turn', { timeout: 6000 }, async t => {
+  const seen = []
+  let rejections = 1
+  const { send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const body = JSON.parse(raw)
+    const tags = chatTags(body)
+    seen.push({ tags, at: performance.now(), body })
+    if (tags.length && rejections-- > 0) {
+      return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    }
+    res.end(event({ content: 'answered' }, 'stop') + done)
+  }, { uploadPacing: { interval: 160, patience: 2000, window: 60000, reuse: 10000 } })
+  const ask = messages => send({ ...request, stream: true, messages }).then(res => res.text())
+  assert.match(await ask([{ role: 'user', content: [{ type: 'text', text: 'r' }, inlineImage('RRRR')] }]), /answered/)
+  assert.deepEqual(seen.map(s => s.tags), [['RRRR'], ['RRRR']])
+  const nextTurn = [
+    { role: 'user', content: [{ type: 'text', text: 'r' }, inlineImage('RRRR')] },
+    { role: 'assistant', content: 'answered' },
+    { role: 'user', content: [{ type: 'text', text: 'new' }, inlineImage('BBBB'), inlineImage('CCCC')] },
+  ]
+  assert.match(await ask(nextTurn), /answered/)
+  assert.deepEqual(seen[2].tags, ['RRRR', 'CCCC'])
+  assert.ok(seen[2].at - seen[1].at >= 110, 'new unseen image waits for its slot')
+  const queued = seen[2].body.messages[2].content
+  assert.equal(queued.some(p => p.type === 'file' && p.file.file_data.endsWith('BBBB')), false)
+  assert.match(queued.at(-1).text, /1 inline image\(s\) omitted.*queued for automatic resend/)
+  const followUp = [...nextTurn, { role: 'assistant', content: 'answered' }, { role: 'user', content: 'next' }]
+  assert.match(await ask(followUp), /answered/)
+  assert.deepEqual(seen[3].tags, ['RRRR', 'BBBB', 'CCCC'])
+  assert.ok(seen[3].at - seen[2].at >= 110, 'deferred image takes the next slot beside reusable images')
+})
+
+test('X-GWB-Wait extends upload slot patience beyond the default', { timeout: 6000 }, async t => {
+  const { headers, seen, ask } = await limitedGateway(t, 1, { interval: 500, patience: 80, window: 3000 })
+  headers['X-GWB-Wait'] = '2'
+  const text = await ask([{ role: 'user', content: [image] }])
+  assert.match(text, /answered/)
+  assert.deepEqual(seen.map(s => s.images), [1, 1])
+  assert.ok(seen[1].at - seen[0].at >= 400, 'slot wait follows the X-GWB-Wait budget')
+})
+
+test('patience zero and the limited window cap still drop an upload immediately', { timeout: 6000 }, async t => {
+  const immediate = await limitedGateway(t, 1, { interval: 500, patience: 0, window: 3000 })
+  immediate.headers['X-GWB-Wait'] = '5'
+  let start = performance.now()
+  assert.match(await immediate.ask([{ role: 'user', content: [image] }]), /answered/)
+  assert.deepEqual(immediate.seen.map(s => s.images), [1, 0])
+  assert.ok(performance.now() - start < 300)
+  const capped = await limitedGateway(t, 1, { interval: 500, patience: 50, window: 200 })
+  capped.headers['X-GWB-Wait'] = '5'
+  start = performance.now()
+  assert.match(await capped.ask([{ role: 'user', content: [image] }]), /answered/)
+  assert.deepEqual(capped.seen.map(s => s.images), [1, 0])
+  assert.ok(performance.now() - start < 300)
+})
+
+test('attachment wait time deducts from the X-GWB-Wait budget for a later cooldown retry', { timeout: 8000 }, async t => {
+  const seen = []
+  let rejected = false
+  const { headers, send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const images = countImages(JSON.parse(raw))
+    seen.push({ images, at: performance.now() })
+    if (images && !rejected) {
+      rejected = true
+      return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    }
+    if (seen.length === 2) return res.writeHead(429, { 'Retry-After': '1' }).end()
+    res.end(event({ content: 'answered' }, 'stop') + done)
+  }, { uploadPacing: { interval: 500, patience: 100, window: 10000 } })
+  headers['X-GWB-Wait'] = '1'
+  const text = await send({ ...request, stream: true, messages: [{ role: 'user', content: [image] }] }).then(res => res.text())
+  assert.equal(seen.length, 2)
+  assert.match(text, /rate_limit_exceeded/)
+  assert.doesNotMatch(text, /answered/)
+})
+
+test('a cooldown retry still runs when the remaining X-GWB-Wait budget covers it after an attachment wait', { timeout: 8000 }, async t => {
+  const seen = []
+  let rejected = false
+  const { headers, send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const images = countImages(JSON.parse(raw))
+    seen.push({ images, at: performance.now() })
+    if (images && !rejected) {
+      rejected = true
+      return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    }
+    if (seen.length === 2) return res.writeHead(429, { 'Retry-After': '1' }).end()
+    res.end(event({ content: 'answered' }, 'stop') + done)
+  }, { uploadPacing: { interval: 500, patience: 100, window: 10000 } })
+  headers['X-GWB-Wait'] = '3'
+  const text = await send({ ...request, stream: true, messages: [{ role: 'user', content: [image] }] }).then(res => res.text())
+  assert.equal(seen.length, 3)
+  assert.match(text, /answered/)
+  assert.ok(seen[2].at - seen[1].at >= 900, 'cooldown wait follows Retry-After')
+})
+
+test('a non-streaming primary completion marks named images accepted and clears them from the pending queue', { timeout: 8000 }, async t => {
+  const seen = []
+  let rejected = false
+  const { send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const tags = chatTags(JSON.parse(raw))
+    seen.push({ tags, at: performance.now() })
+    if (tags.length && !rejected) {
+      rejected = true
+      return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: 'plain-ok' }, finish_reason: 'stop' }],
+    }))
+  }, { uploadPacing: { interval: 60, patience: 0, reuse: 400, window: 60000 } })
+  const ask = messages => send({ ...request, messages }).then(async res => {
+    assert.equal(res.status, 200)
+    return res.json()
+  })
+  const first = [{ role: 'user', content: [{ type: 'text', text: 'look' }, image] }]
+  assert.equal((await ask(first)).choices[0].message.content, 'plain-ok')
+  assert.deepEqual(seen.map(s => s.tags), [['AAAA'], []])
+  await new Promise(resolve => setTimeout(resolve, 90))
+  const pending = [...first, { role: 'assistant', content: 'plain-ok' }, { role: 'user', content: 'next' }]
+  assert.equal((await ask(pending)).choices[0].message.content, 'plain-ok')
+  assert.deepEqual(seen[2].tags, ['AAAA'])
+  const reusable = [...pending, { role: 'assistant', content: 'plain-ok' }, { role: 'user', content: 'again' }]
+  assert.equal((await ask(reusable)).choices[0].message.content, 'plain-ok')
+  assert.deepEqual(seen[3].tags, ['AAAA'])
+  await new Promise(resolve => setTimeout(resolve, 480))
+  const expired = [...reusable, { role: 'assistant', content: 'plain-ok' }, { role: 'user', content: 'later' }]
+  assert.equal((await ask(expired)).choices[0].message.content, 'plain-ok')
+  assert.deepEqual(seen[4].tags, [])
+})
+
+test('unnamed inline media triggers pacing without being stored as a reusable or pending name', { timeout: 8000 }, async t => {
+  const remote = { type: 'image_url', image_url: { url: 'https://example.com/a.png' } }
+  const mediaCount = body => body.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
+    .filter(p => ['image_url', 'input_image', 'file', 'input_file'].includes(p.type)).length
+  const seen = []
+  let rejections = 0
+  const { send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const body = JSON.parse(raw)
+    const media = mediaCount(body)
+    seen.push({ media, body, at: performance.now() })
+    if (media && rejections-- > 0) {
+      return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    }
+    res.end(event({ content: 'answered' }, 'stop') + done)
+  }, { uploadPacing: { interval: 150, patience: 0, reuse: 5000, window: 60000 } })
+  const ask = messages => send({ ...request, stream: true, messages }).then(res => res.text())
+  // An accepted unnamed image must not become reusable under an undefined key.
+  assert.match(await ask([{ role: 'user', content: [{ type: 'text', text: 'first' }, remote] }]), /answered/)
+  assert.deepEqual(seen.map(s => s.media), [1])
+  // Trigger the limited upload window with a named image that gets rejected once.
+  rejections = 1
+  assert.match(await ask([{ role: 'user', content: [image] }]), /answered/)
+  assert.deepEqual(seen.slice(1).map(s => s.media), [1, 0])
+  // A new unnamed image replays while the slot is still in the future: it must be dropped, not reused.
+  const replay = [
+    { role: 'user', content: [{ type: 'text', text: 'first' }, remote] },
+    { role: 'assistant', content: 'answered' },
+    { role: 'user', content: [{ type: 'text', text: 'again' }, remote] },
+  ]
+  assert.match(await ask(replay), /answered/)
+  const omitted = seen[3]
+  assert.equal(omitted.media, 0)
+  assert.match(omitted.body.messages[2].content.at(-1).text, /inline image\(s\) omitted after upstream attachment failure/)
+  assert.match(omitted.body.messages[0].content.at(-1).text, /earlier inline image\(s\) omitted while uploads are limited/)
+  // Once the slot arrives the unnamed image is sent normally.
+  await new Promise(resolve => setTimeout(resolve, 180))
+  assert.match(await ask([{ role: 'user', content: [{ type: 'text', text: 'later' }, remote] }]), /answered/)
+  assert.equal(seen[4].media, 1)
+})
+
+test('upload pacer tracks only valid names and caps the deferred queue', () => {
+  const uploads = createUploadPacer({ window: 60000, interval: 1000, patience: 0, reuse: 60000 })
+  uploads.accepted([undefined, '', 'a'], performance.now())
+  uploads.defer([undefined, ''])
+  assert.equal(uploads.reusable('a'), true)
+  assert.equal(uploads.reusable(undefined), false)
+  assert.equal(uploads.reusable(''), false)
+  assert.equal(uploads.pending(undefined), false)
+  assert.equal(uploads.pending(''), false)
+  const names = Array.from({ length: 256 }, (_, i) => 'img' + i)
+  uploads.defer([...names, undefined])
+  assert.equal(uploads.pending('img0'), true)
+  assert.equal(uploads.pending('img255'), true)
+  uploads.defer(['overflow'])
+  assert.equal(uploads.pending('img0'), false)
+  assert.equal(uploads.pending('overflow'), true)
+  uploads.accepted(['img255'], performance.now())
+  assert.equal(uploads.pending('img255'), false)
+  assert.equal(uploads.reusable('img255'), true)
+})
+
+test('re-evaluates reusable images after an upload slot wait and caps reservations by the remaining limited window', { timeout: 6000 }, async t => {
+  let fakeNow = 1000
+  t.mock.method(performance, 'now', () => fakeNow)
+  const pacer = createUploadPacer({ window: 500, interval: 200, patience: 1000, reuse: 1000 })
+  pacer.rejected(['a']) // limitedUntil = 1500, nextSlot = 1200
+  fakeNow = 1150 // remaining = 350, delay = 50 -> nextSlot becomes 1400
+  assert.equal(pacer.reserve(true, 5000), 50)
+  fakeNow = 1160 // remaining = 340, delay = 240 -> nextSlot becomes 1600? Wait: 240 <= 340, nextSlot = 1600
+  assert.equal(pacer.reserve(true, 5000), 240)
+  fakeNow = 1170 // remaining = 330, delay = 430 > remaining (330) -> must not reserve past limitedUntil
+  assert.equal(pacer.reserve(true, 5000), undefined)
+  t.mock.restoreAll()
+
+  const seen = []
+  let rejections = 1
+  const { send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    const tags = chatTags(JSON.parse(raw))
+    seen.push(tags)
+    if (tags.length && rejections-- > 0) {
+      return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    }
+    res.end(event({ content: 'answered' }, 'stop') + done)
+  }, { uploadPacing: { interval: 220, patience: 2000, reuse: 90, window: 60000 } })
+  const ask = messages => send({ ...request, stream: true, messages }).then(res => res.text())
+  assert.match(await ask([{ role: 'user', content: [{ type: 'text', text: 'r' }, inlineImage('RRRR')] }]), /answered/)
+  assert.deepEqual(seen, [['RRRR'], ['RRRR']])
+  // Immediately send a second turn while RRRR is still reusable (reuse=90ms), but the slot wait (~220ms) outlasts RRRR's reuse TTL.
+  const second = [
+    { role: 'user', content: [{ type: 'text', text: 'r' }, inlineImage('RRRR')] },
+    { role: 'assistant', content: 'answered' },
+    { role: 'user', content: [{ type: 'text', text: 'n' }, inlineImage('NNNN')] },
+  ]
+  assert.match(await ask(second), /answered/)
+  assert.deepEqual(seen[2], ['NNNN'])
+})
+
+test('metrics estimatedInput reflects limited-window media omission and post-cooldown body restoration', { timeout: 6000 }, async t => {
+  const big = inlineImage('A'.repeat(4000))
+  let step = 0
+  const { gateway, headers, send } = await localGateway(t, async (req, res) => {
+    let raw = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) raw += chunk
+    step++
+    if (step === 1 || step === 4) return res.writeHead(502, { 'Content-Type': 'application/json' }).end(rejection)
+    if (step === 5) return res.writeHead(429, { 'Retry-After': '1' }).end()
+    res.end(event({ content: 'ok' }, 'stop') + done)
+  }, { uploadPacing: { interval: 400, patience: 0, window: 350, reuse: 60000 } })
+  const metrics = () => fetch(gateway.base + '/metrics', { headers }).then(r => r.json())
+  // Request 1: step 1 rejects (sets 350ms limited window), step 2 falls back without image.
+  await (await send({ ...request, stream: true, messages: [{ role: 'user', content: [{ type: 'text', text: 'x' }, big] }] })).text()
+  // Request 2 (already limited, attachmentFailures === 0!): step 3 omits image on attempt 1 and succeeds.
+  const secondImg = inlineImage('B'.repeat(4000))
+  await (await send({ ...request, stream: true, messages: [{ role: 'user', content: [{ type: 'text', text: 'z' }, secondImg] }] })).text()
+  const firstAttemptOmittedEstimate = (await metrics()).recent[0].estimatedInput
+  assert.ok(firstAttemptOmittedEstimate < 400, `expected first-attempt omitted estimatedInput < 400, got ${firstAttemptOmittedEstimate}`)
+  // Wait for 350ms window to expire, then Request 3 hits 502 attachment error (step 4 -> strips image), then 429 Retry-After: 1s (step 5 -> 350ms window expires during 1s cooldown -> step 6 restores originalBody).
+  await new Promise(resolve => setTimeout(resolve, 380))
+  headers['X-GWB-Wait'] = '5'
+  await (await send({ ...request, stream: true, messages: [{ role: 'user', content: [{ type: 'text', text: 'y' }, big] }] })).text()
+  const restoredEstimate = (await metrics()).recent[0].estimatedInput
+  assert.ok(restoredEstimate > 1000, `expected restored estimatedInput > 1000, got ${restoredEstimate}`)
 })
